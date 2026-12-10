@@ -117,6 +117,14 @@ class WebhookSubscriber:
             "Protocol": "Redfish",
             "EventTypes": self.event_types,
             "Context": f"target_{self.target_id}",
+            # Some BMCs (e.g. Supermicro) persist webhook subscriptions in a
+            # disabled state unless the vendor OEM flag is set. Without it, the
+            # BMC accepts and stores the subscription but never delivers events
+            # — a silent zero-alert state that still looks "healthy". Vendors
+            # that don't understand the OEM field ignore it harmlessly.
+            "Oem": {
+                "Supermicro": {"EnableSubscription": True},
+            },
         }
 
         # Some BMCs support severity filtering in subscription
@@ -277,6 +285,25 @@ class WebhookSubscriber:
                         continue
                     sub_id = odata.split("/")[-1]
                     if data.get("Destination") == self.webhook_url:
+                        # Adopting a disabled subscription would lock in a silent
+                        # no-delivery state; drop it so create_subscription()
+                        # recreates it with the enable flag set.
+                        if not self._is_enabled_subscription(data):
+                            logger.warning(
+                                "Refusing to adopt disabled webhook subscription %s "
+                                "for %s; deleting so it can be recreated",
+                                sub_id,
+                                self.target_name,
+                            )
+                            with suppress(Exception):
+                                d = await client.delete(f"{self.base_url}{odata}")
+                                if d.status_code in (200, 204, 404):
+                                    logger.info(
+                                        "Deleted disabled webhook subscription %s for %s",
+                                        sub_id,
+                                        self.target_name,
+                                    )
+                            continue
                         # Ours already exists — adopt the first match rather than
                         # create a duplicate, but keep scanning so additional
                         # orphans for this target are still cleaned up.
@@ -380,11 +407,30 @@ class WebhookSubscriber:
             )
             return False
 
-    async def verify_subscription(self) -> bool:
-        """Verify subscription still exists on BMC.
+    @staticmethod
+    def _is_enabled_subscription(data: dict) -> bool:
+        """Whether a BMC webhook-subscription payload is enabled and deliverable.
 
-        Returns:
-            True if subscription exists and is active
+        Existence alone is not enough: some BMCs (e.g. Supermicro) store webhook
+        subscriptions in a disabled state, which returns HTTP 200 on GET but
+        never delivers events. Treating that as healthy produced silent zero-
+        alert coverage. A subscription is usable only if it is not explicitly
+        disabled via standard ``Status.State`` or the Supermicro OEM flag.
+        """
+        oem = (data.get("Oem") or {}).get("Supermicro") or {}
+        if oem.get("EnableSubscription") is False:
+            return False
+        status_state = (data.get("Status") or {}).get("State")
+        if status_state and status_state.casefold() == "disabled":
+            return False
+        return True
+
+    async def verify_subscription(self) -> bool:
+        """Verify subscription still exists AND is enabled on the BMC.
+
+        Returns True only if the subscription is present and not disabled.
+        A disabled subscription returns False so the alert-manager's re-verify
+        loop tears it down and recreates it (which now sets the enable flag).
         """
         if not self._subscription_url:
             return False
@@ -396,7 +442,9 @@ class WebhookSubscriber:
                 timeout=10.0,
             ) as client:
                 response = await client.get(self._subscription_url)
-                return bool(response.status_code == 200)
+                if response.status_code != 200:
+                    return False
+                return self._is_enabled_subscription(response.json())
 
         except Exception as e:  # noqa: BLE001 — verification is best-effort
             logger.warning(

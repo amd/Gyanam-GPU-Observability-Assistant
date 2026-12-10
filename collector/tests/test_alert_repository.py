@@ -46,9 +46,9 @@ async def test_dedup_by_source_id(tmp_path):
     repo = await _repo(tmp_path)
     now = datetime.now(UTC)
     ev = _mk(1, "crit", "Critical", now, "/e/1")
-    assert await repo.create_alerts_batch([ev]) == 1
-    assert await repo.create_alerts_batch([ev]) == 0  # re-pull dedups
-    assert await repo.create_alerts_batch([ev, ev]) == 0  # in-batch dup too
+    assert len(await repo.create_alerts_batch([ev])) == 1
+    assert len(await repo.create_alerts_batch([ev])) == 0  # re-pull dedups
+    assert len(await repo.create_alerts_batch([ev, ev])) == 0  # in-batch dup too
     await repo.close()
 
 
@@ -57,8 +57,8 @@ async def test_dedup_without_source_id_uses_timestamp(tmp_path):
     now = datetime.now(UTC)
     a = _mk(1, "x", "Critical", now, None)
     b = _mk(1, "x", "Critical", now, None)  # same ts+msg -> same key
-    assert await repo.create_alerts_batch([a]) == 1
-    assert await repo.create_alerts_batch([b]) == 0
+    assert len(await repo.create_alerts_batch([a])) == 1
+    assert len(await repo.create_alerts_batch([b])) == 0
     await repo.close()
 
 

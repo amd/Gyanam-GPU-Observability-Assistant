@@ -5,7 +5,7 @@ services:
       context: ./collector
       dockerfile: Dockerfile
       args:
-        # Set PIP_TRUSTED_HOST=1 in .env to relax PyPI cert checks behind a
+        # Set PIP_TRUSTED_HOST=1 in .env to relax PyPI/cert checks behind a
         # TLS-intercepting proxy. Empty (default) = full TLS verification.
         PIP_TRUSTED_HOST: ${PIP_TRUSTED_HOST:-}
     #user: "0:0"  # Run as root
@@ -70,6 +70,8 @@ services:
     # replica capped at MAX_TARGETS_PER_SHARD=200 -> 3 x 200 = 600 capacity).
     # Small deployments can scale down (`--scale collector=1`); large ones scale
     # up. Honoured natively by Docker Compose v2 `up`.
+    # Webhook ingress from BMCs outside the docker network is opt-in via
+    # docker-compose.webhook.yml (publishes 8081, pins a single replica).
     deploy:
       replicas: 3
     # Resource limits scaled for 300+ endpoints
@@ -115,8 +117,15 @@ services:
       - UI_USERNAME=${UI_USERNAME:-}
       - UI_PASSWORD=${UI_PASSWORD:-}
       - GYANAM_ALLOW_DEFAULT_PASSWORD=${GYANAM_ALLOW_DEFAULT_PASSWORD:-}
+      # Presigned bundle download URL for remote MCP agents (get_bundle_path).
+      # Empty = same-host deployment: only the local filesystem path is returned.
+      # Set e.g. https://gyanam.example.com when the agent does NOT share the volume.
+      - MCP_ENABLED=${MCP_ENABLED:-false}
+      - MCP_BUNDLE_URL_BASE=${MCP_BUNDLE_URL_BASE:-}
+      - MCP_BUNDLE_URL_TTL_SECONDS=${MCP_BUNDLE_URL_TTL_SECONDS:-300}
     volumes:
       - shared_data:/app/data
+      - bundle_data:/data/bundles
       - ./collector/config:/app/config:ro
     depends_on:
       - collector
@@ -248,12 +257,70 @@ services:
     networks:
       - monitoring
 
+  agent:
+    build:
+      context: .
+      dockerfile: agent/Dockerfile
+      args:
+        PIP_TRUSTED_HOST: ${PIP_TRUSTED_HOST:-}
+    command: ["python", "-m", "agent.src.main"]
+    environment:
+      - DATABASE_URL=sqlite:///data/targets.db
+      - ALERTS_DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-gyanam}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-gyanam_alerts}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - INFLUXDB_URL=http://influxdb:8086
+      - INFLUXDB_TOKEN=${INFLUXDB_TOKEN}
+      - INFLUXDB_ORG=${INFLUXDB_ORG:-prometheus}
+      - INFLUXDB_BUCKET=${INFLUXDB_BUCKET:-gpu_metrics}
+      # LLM configuration — customer-sourced, no default assumed.
+      # Leave LLM_MODEL empty to run in grounded-fallback mode (no LLM required).
+      - LLM_MODEL=${LLM_MODEL:-}
+      - LLM_URL=${LLM_URL:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_VERIFY_SSL=${LLM_VERIFY_SSL:-false}
+      # Agent tuning
+      - AGENT_HOST=0.0.0.0
+      - AGENT_PORT=8082
+      - AGENT_MAX_STEPS=${AGENT_MAX_STEPS:-10}
+      - AGENT_INCLUDE_EXAMPLES=${AGENT_INCLUDE_EXAMPLES:-false}
+      # Diagnostic-log task/download timeouts (seconds). Some BMCs take >10 min
+      # to assemble an on-demand diagnostic bundle; the collector's default
+      # 600s would abort before completion.
+      - AGENT_TASK_TIMEOUT=${AGENT_TASK_TIMEOUT:-1800}
+      - AGENT_DOWNLOAD_TIMEOUT=${AGENT_DOWNLOAD_TIMEOUT:-1800}
+      - BUNDLE_OUTPUT_DIR=/data/bundles
+      # MCP server
+      - MCP_ENABLED=${MCP_ENABLED:-false}
+    volumes:
+      - shared_data:/app/data
+      - bundle_data:/data/bundles
+      - ./collector/config:/app/config:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8082/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 1
+    networks:
+      - monitoring
+
 volumes:
   shared_data:
   influxdb_data:
   influxdb_config:
   grafana_data:
   postgres_data:
+  bundle_data:
 
 networks:
   monitoring:

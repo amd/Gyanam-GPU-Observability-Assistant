@@ -166,6 +166,7 @@ def _fake_config(retention_days=0, cleanup_interval_hours=0):
         ),
         polling=SimpleNamespace(timeout_seconds=10, task_poll_interval=1),
         redfish=SimpleNamespace(collect_endpoint="/redfish", collect_body={}),
+        mcp=SimpleNamespace(enabled=False, bundle_output_dir="/tmp/bundles"),
     )
 
 

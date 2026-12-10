@@ -542,11 +542,11 @@ async def test_dedup_does_not_recycle_decoded_alert(tmp_path):
     # must NOT re-queue it for another decode cycle.
     repo = await _repo(tmp_path)
     ev = _mk(1, "cper-a", {"DiagnosticDataType": "CPER", "AdditionalDataURI": "/a/attach"})
-    assert await repo.create_alerts_batch([ev]) == 1
+    assert len(await repo.create_alerts_batch([ev])) == 1
     aid = (await repo.get_pending_cper_alerts())[0].id
     await repo.set_cper_result(aid, status="decoded", refined_message="done", decoded={"x": 1})
     # Re-ingest the identical event (as an hourly baseline re-pull would).
-    assert await repo.create_alerts_batch([ev]) == 0  # deduped, not re-inserted
+    assert len(await repo.create_alerts_batch([ev])) == 0  # deduped, not re-inserted
     assert await repo.get_pending_cper_alerts() == []  # not re-queued
     a = await repo.get_alert(aid)
     assert a.cper_status == "decoded" and a.refined_message == "done"  # untouched

@@ -22,6 +22,23 @@
 Downloads raw tar.gz bundles from BMC targets via the same Redfish
 task-based workflow used by the poller, but stores the blob to disk
 instead of unpacking it for metric extraction.
+
+Concurrency contract (see collect_single / collect_all):
+
+- Requests are keyed per target by their *evidence request* — the
+  diagnostic-type body that will be sent to the BMC plus the trigger
+  class. Two requests asking for the same evidence on the same target
+  are coalesced: while a collection is running the request is folded
+  into it instead of being rejected or queued (this is the alert-storm
+  path — a cascade of alerts for one node must not stack collections).
+- A request whose evidence *differs materially* from the in-flight one
+  (different DiagnosticDataType / OEMDiagnosticDataType, or a manual
+  trigger interleaved with a policy collection) waits on a small
+  bounded per-target queue instead of being dropped (this is the
+  "genuinely different evidence" path — a manual all-logs pull while a
+  policy OEM pull is already running must still happen).
+- The queue is bounded and stale entries are reaped so a long-running
+  BMC task can never pile up an unbounded backlog of queued requests.
 """
 
 import asyncio
@@ -62,6 +79,8 @@ class LogCollector:
         download_timeout: int = 600,
         collect_endpoint: str = "/redfish/v1/Systems/UBB/LogServices/DiagLogs/Actions/LogService.CollectDiagnosticData",
         collect_body: dict | None = None,
+        collection_queue_size: int | None = None,
+        collection_queue_ttl_seconds: int | None = None,
     ):
         self.repository = repository
         self.storage_dir = Path(storage_dir)
@@ -76,8 +95,21 @@ class LogCollector:
             "OEMDiagnosticDataType": "AllLogs",
         }
         self._semaphore = asyncio.Semaphore(max_concurrent)
-        # Per-target locks to prevent double collection of same target
+        # Per-target locks prevent two collections of the *same evidence*
+        # from running at once; per-target bounded queues hold requests
+        # whose evidence differs from the in-flight one (see module docstring).
         self._target_locks: dict[int, asyncio.Lock] = {}
+        self._target_queues: dict[int, "asyncio.Queue[dict]"] = {}
+        # Evidence request currently running per target, so identical
+        # requests can be coalesced instead of rejected or queued.
+        self._active_requests: dict[int, tuple] = {}
+        # Queue capacity per target and stale-request TTL. The queue caps
+        # how much extra BMC work one node can accumulate behind a long
+        # diagnostic task; the TTL drops entries that would be pointless
+        # by the time the slot frees (enqueue timestamps stored in each
+        # queued request, compared against loop time in _request_is_stale).
+        self.collection_queue_size = 1 if collection_queue_size is None else int(collection_queue_size)
+        self.collection_queue_ttl_seconds = 300 if collection_queue_ttl_seconds is None else float(collection_queue_ttl_seconds)
         self._bulk_in_progress = False
 
         # Ensure storage directory exists
@@ -88,12 +120,47 @@ class LogCollector:
             self._target_locks[target_id] = asyncio.Lock()
         return self._target_locks[target_id]
 
+    def _get_target_queue(self, target_id: int) -> "asyncio.Queue[dict]":
+        """Per-target bounded queue of requests whose evidence differs from
+        the in-flight collection (see collect_single)."""
+        if target_id not in self._target_queues:
+            self._target_queues[target_id] = asyncio.Queue(maxsize=self.collection_queue_size)
+        return self._target_queues[target_id]
+
+    def _evidence_key(
+        self,
+        *,
+        collect_body: dict | None,
+        trigger: str,
+    ) -> tuple:
+        """The evidence a request will ask the BMC for.
+
+        A collection is an *identical* request (and therefore coalesced,
+        not queued) when it targets the same node, asks for the same
+        diagnostic payload, and carries the same trigger intent. A manual
+        request interleaved with a policy one is inherently different
+        (the operator is waiting on it), exactly as a different
+        DiagnosticDataType is a different evidence need.
+        """
+        body = collect_body or self.collect_body
+        diagnostic_type = body.get("DiagnosticDataType")
+        oem_type = body.get("OEMDiagnosticDataType")
+        return (diagnostic_type, oem_type, trigger)
+
+    @staticmethod
+    def _request_is_stale(enqueued_at: float, ttl: float) -> bool:
+        """Queued requests older than the TTL are pointless by the time a
+        slot frees (a 12-minute BMC task would otherwise pile up stale
+        one-shot pulls). Pruned with zero effect on in-flight work."""
+        return asyncio.get_running_loop().time() - enqueued_at > ttl
+
     async def collect_single(
         self,
         target_id: int,
         *,
         trigger: str = "manual",
         trigger_message_id: str | None = None,
+        collect_body: dict | None = None,
     ) -> dict:
         """Collect diagnostic logs from a single target.
 
@@ -101,6 +168,8 @@ class LogCollector:
             target_id: Target to collect from.
             trigger: What initiated this collection ("manual" | "policy" | "bulk").
             trigger_message_id: Redfish MessageId that fired a policy collection.
+            collect_body: Optional per-request diagnostic body. When omitted the
+                collector-wide default body is used.
 
         Returns:
             Dict with collection result info.
@@ -110,13 +179,114 @@ class LogCollector:
             return {"success": False, "error": "Target not found"}
 
         lock = self._get_target_lock(target_id)
+        request_key = self._evidence_key(collect_body=collect_body, trigger=trigger)
         if lock.locked():
-            return {"success": False, "error": "Collection already in progress for this target"}
+            # ── Coalesce identical evidence requests ────────────────────
+            # The exact same diagnostic payload is already being pulled for
+            # this node — fold into the in-flight collection (alert-storm
+            # path) instead of rejecting or piling up identical work.
+            if request_key == self._active_requests.get(target_id):
+                return {
+                    "success": True,
+                    "error": None,
+                    "coalesced": True,
+                    "message": (
+                        "Collection already in progress for this target "
+                        "with the same evidence request — folded into it"
+                    ),
+                }
+            # ── Genuinely different evidence: bounded queue ─────────────
+            # The lock-holder's drain is the only runner for queued
+            # requests, so the caller can return immediately and honestly:
+            # the work is guaranteed to run (or be pruned) by the holder.
+            # No caller-side preemption — it would race the drain and let
+            # an item run twice.
+            queue = self._get_target_queue(target_id)
+            try:
+                queue.put_nowait(
+                    {
+                        "target_id": target_id,
+                        "enqueued_at": asyncio.get_running_loop().time(),
+                        "trigger": trigger,
+                        "collect_body": collect_body,
+                    }
+                )
+            except asyncio.QueueFull:
+                return {
+                    "success": False,
+                    "queued": False,
+                    "error": (
+                        "Collection already in progress for this target — "
+                        f"queue is full (depth {queue.qsize()})"
+                    ),
+                }
+            return {
+                "success": False,
+                "queued": True,
+                "error": (
+                    "Collection already in progress for this target — "
+                    f"queued behind it (queue depth {queue.qsize()})"
+                ),
+            }
 
         async with lock:
-            return await self._collect_from_target(
-                target, trigger=trigger, trigger_message_id=trigger_message_id
-            )
+            self._active_requests[target_id] = request_key
+            try:
+                result = await self._collect_from_target(
+                    target,
+                    trigger=trigger,
+                    trigger_message_id=trigger_message_id,
+                    collect_body=collect_body,
+                )
+            finally:
+                self._active_requests.pop(target_id, None)
+
+            # ── Drain the per-target queue: new requests can have queued
+            # while this collection ran. Run them only while they are still
+            # fresh and only if their evidence differs from what we just
+            # collected (identical ones were coalesced/folded already).
+            if target_id in self._target_queues:
+                queue = self._target_queues[target_id]
+                deadline = asyncio.get_running_loop().time() + 10
+                while not queue.empty():
+                    if asyncio.get_running_loop().time() > deadline:
+                        logger.warning(
+                            "Queue drain deadline hit for target %d — leaving %d queued",
+                            target_id, queue.qsize(),
+                        )
+                        break
+                    item = await queue.get()
+                    if self._request_is_stale(item.get("enqueued_at", 0), self.collection_queue_ttl_seconds):
+                        continue
+                    if item.get("trigger") == "manual":
+                        # A person is waiting — run this one even if the
+                        # evidence matches what we just collected.
+                        logger.info("Running queued manual collection for target %d", target_id)
+                        await self._collect_from_target(
+                            target,
+                            trigger="manual",
+                            trigger_message_id=None,
+                            collect_body=item.get("collect_body"),
+                        )
+                        continue
+                    alt_key = self._evidence_key(
+                        collect_body=item.get("collect_body"),
+                        trigger=item.get("trigger") or "policy",
+                    )
+                    if alt_key != request_key:
+                        logger.info(
+                            "Running queued collection for target %d (evidence differs from in-flight)",
+                            target_id,
+                        )
+                        await self._collect_from_target(
+                            target,
+                            trigger=item.get("trigger") or "policy",
+                            trigger_message_id=None,
+                            collect_body=item.get("collect_body"),
+                        )
+                    # else: same evidence folded into the collection that
+                    # just finished — nothing further to do.
+            return result
 
     async def collect_all(self) -> dict:
         """Collect logs from all enabled targets in parallel.
@@ -147,7 +317,13 @@ class LogCollector:
                             "error": "Already in progress",
                         }
                     async with lock:
-                        return await self._collect_from_target(t, trigger="bulk")
+                        self._active_requests[t.id] = self._evidence_key(
+                            collect_body=None, trigger="bulk"
+                        )
+                        try:
+                            return await self._collect_from_target(t, trigger="bulk")
+                        finally:
+                            self._active_requests.pop(t.id, None)
 
             results = await asyncio.gather(
                 *[_collect_with_semaphore(t) for t in targets],
@@ -191,6 +367,7 @@ class LogCollector:
         *,
         trigger: str = "manual",
         trigger_message_id: str | None = None,
+        collect_body: dict | None = None,
     ) -> dict:
         """Download the diagnostic log bundle from a single target."""
         start_time = datetime.now(UTC)
@@ -212,7 +389,7 @@ class LogCollector:
         )
 
         try:
-            content = await self._collect_via_redfish(target)
+            content = await self._collect_via_redfish(target, collect_body=collect_body)
             file_path.write_bytes(content)
             file_size = len(content)
 
@@ -283,7 +460,7 @@ class LogCollector:
                 "duration_ms": duration_ms,
             }
 
-    async def _collect_via_redfish(self, target: Target) -> bytes:
+    async def _collect_via_redfish(self, target: Target, collect_body: dict | None = None) -> bytes:
         """Collect logs via the standard Redfish task-based workflow."""
         password = self.repository.decrypt_password(target)
         token = self.repository.decrypt_token(target)
@@ -303,7 +480,7 @@ class LogCollector:
             endpoint = target.telemetry_endpoint or self.collect_endpoint
             response = await client.collect_diagnostic_data(
                 collect_endpoint=endpoint,
-                collect_body=self.collect_body,
+                collect_body=collect_body or self.collect_body,
             )
 
             # Self-heal a wrong/hardcoded action URI. The CollectDiagnosticData
@@ -324,7 +501,7 @@ class LogCollector:
                     await self.repository.update_target(target.id, telemetry_endpoint=discovered)
                     response = await client.collect_diagnostic_data(
                         collect_endpoint=discovered,
-                        collect_body=self.collect_body,
+                        collect_body=collect_body or self.collect_body,
                     )
 
         if not response.success:

@@ -19,7 +19,7 @@
 # SOFTWARE.
 """SQLAlchemy models for target system configuration."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import JSON, Boolean, DateTime, Float, Index, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB
@@ -168,6 +168,32 @@ class Target(Base):
         if (self.use_ssl and self.port == 443) or (not self.use_ssl and self.port == 80):
             return f"{protocol}://{self.host}"
         return f"{protocol}://{self.host}:{self.port}"
+
+
+class AgentSettings(Base):
+    """Customer-configurable LLM endpoint for the bundling agent.
+
+    Singleton row (``id=1``). The API key is Fernet-encrypted at rest using the
+    same ``ENCRYPTION_KEY`` that protects BMC credentials.
+    """
+
+    __tablename__ = "agent_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model: Mapped[str] = mapped_column(String(255), nullable=False)
+    base_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    encrypted_api_key: Mapped[str] = mapped_column(Text, nullable=False)
+    verify_ssl: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    max_steps: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
+    # JSON object of additional HTTP headers sent on every LLM request.
+    # Covers any gateway auth pattern not expressible as a standard API key:
+    # e.g. {"Ocp-Apim-Subscription-Key": "..."} for Azure APIM / AMD Nabu,
+    # {"X-Tenant-ID": "..."} for multi-tenant gateways.
+    # NULL and "{}" both mean no extra headers.
+    extra_headers_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
 
 
 class CollectedLog(Base):
@@ -438,3 +464,72 @@ class LogCursor(AlertBase):
     )
 
     __table_args__ = (Index("ix_log_cursors_target_uri", "target_id", "entries_uri", unique=True),)
+
+
+class EvidenceBundle(AlertBase):
+    """Evidence bundle produced by the agentic bundling agent for a single alert.
+
+    Lives on the PostgreSQL alert store alongside Alert and LogCursor — it
+    references alert_id and is part of the alert investigation flow. Picked up
+    automatically by init_db via AlertBase.metadata.create_all.
+
+    Status lifecycle:
+        pending    — created, agent investigation not yet started
+        assembling — agent has produced a BundleSpec, collector is collecting
+        complete   — all evidence types collected successfully
+        partial    — some evidence types missing but CPER + telemetry present
+        failed     — collection failed entirely
+        grounded   — agent unavailable, deterministic fallback scope used
+    """
+
+    __tablename__ = "evidence_bundles"
+    __table_args__ = (
+        Index("ix_bundles_node_window", "node", "window_start", "window_end"),
+        Index("ix_bundles_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+    # The alert that triggered this bundle (denormalized — alert may be deleted).
+    alert_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    node: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    # Status of bundle assembly (see lifecycle above).
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+
+    # Filesystem path to the assembled bundle.tar.gz (set after assembly).
+    bundle_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # Evidence window determined by the agent (set after BundleSpec is produced).
+    window_start: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    window_end: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    # Agent output quality tier: full | partial | grounded.
+    agent_confidence_tier: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
+    # Whether DME metrics were available and included in the telemetry CSV.
+    dme_enrichment_available: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+
+    # Full manifest.json stored in DB for fast MCP retrieval (avoids disk read).
+    manifest: Mapped[dict | None] = mapped_column(_JSONB, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(UTC).replace(tzinfo=None),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(UTC).replace(tzinfo=None),
+        onupdate=lambda: datetime.now(UTC).replace(tzinfo=None),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<EvidenceBundle(id={self.id}, alert_id={self.alert_id}, "
+            f"node='{self.node}', status='{self.status}')>"
+        )

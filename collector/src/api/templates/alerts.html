@@ -323,6 +323,7 @@
                                         {% if alert.refined_message %}
                                         <button type="button" class="btn btn-sm" style="padding: 2px 8px; font-size: 0.72rem; background:#e0e7ff; color:#3730a3;" onclick="loadCper(this, {{ alert.id }})">Load decoded CPER</button>
                                         {% endif %}
+                                        <button type="button" class="btn btn-sm" style="padding: 2px 8px; font-size: 0.72rem; background:#dcfce7; color:#166534;" onclick="createBundle(this, {{ alert.id }})">📦 Create Evidence Bundle</button>
                                         <pre class="raw-json" style="display:none; white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow:auto; background:#0f172a; color:#e2e8f0; padding:8px; border-radius:4px; font-size:0.72rem; margin-top:4px;"></pre>
                                         <div class="cper-view" style="display:none; max-height: 420px; overflow:auto; background:#f8fafc; border:1px solid #e2e8f0; padding:8px; border-radius:4px; font-size:0.72rem; margin-top:4px;"></div>
                                     </div>
@@ -571,6 +572,29 @@ function formatTimeAgo(date) {
 }
 
 // Filtering/search/pagination are handled server-side (GET form). See routes/alerts.py.
+
+// Manually trigger evidence-bundle assembly for one alert. The API proxies to
+// the agent sidecar (/investigate) and returns the new bundle id immediately.
+async function createBundle(button, alertId) {
+    const original = button.textContent;
+    button.disabled = true;
+    button.textContent = 'Creating…';
+    try {
+        const resp = await fetch(`/logs/api/alerts/${alertId}/bundle`, {method: 'POST'});
+        const data = await resp.json();
+        if (!resp.ok) {
+            throw new Error(data.detail || `HTTP ${resp.status}`);
+        }
+        button.textContent = `Bundle #${data.bundle_id} created`;
+        button.style.background = '#bbf7d0';
+    } catch (e) {
+        button.textContent = 'Failed — check agent';
+        button.style.background = '#fee2e2';
+        button.style.color = '#991b1b';
+        console.error('Bundle trigger failed:', e);
+        setTimeout(() => { button.disabled = false; button.textContent = original; button.style.background = '#dcfce7'; button.style.color = '#166534'; }, 4000);
+    }
+}
 
 function toggleDetails(button) {
     const details = button.previousElementSibling;

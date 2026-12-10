@@ -42,7 +42,7 @@ class FakeRepo:
         if self.fail:
             raise RuntimeError("alert store down")
         self.written.extend(batch)
-        return len(batch)
+        return list(range(1, len(batch) + 1))  # stub IDs
 
     async def delete_alerts_before(self, cutoff):
         self.deleted_before.append(cutoff)

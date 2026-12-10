@@ -44,11 +44,13 @@ from .api.routes import (
     alerts_router,
     datahall_router,
     health_router,
+    llm_settings_router,
     logs_router,
     redfish_router,
     schemas_router,
     targets_router,
 )
+from .mcp.server import router as mcp_router
 from .config import get_config, get_settings
 from .database.repository import TargetRepository
 from .log_collector import LogCollector
@@ -136,6 +138,12 @@ async def lifespan(app: FastAPI):
         download_timeout=config.collected_logs.download_timeout,
         collect_endpoint=config.redfish.collect_endpoint,
         collect_body=config.redfish.collect_body,
+        collection_queue_size=getattr(
+            config.collected_logs, "collection_queue_size", None
+        ),
+        collection_queue_ttl_seconds=getattr(
+            config.collected_logs, "collection_queue_ttl_seconds", None
+        ),
     )
     app_state["log_collector"] = log_collector
     logger.info("Log collector initialized")
@@ -168,6 +176,9 @@ async def lifespan(app: FastAPI):
             f"{config.collected_logs.cleanup_interval_hours}h, "
             f"keep for {config.collected_logs.retention_days} days)"
         )
+
+    if config.mcp.enabled:
+        logger.info("MCP server enabled at POST /mcp (bundle_output_dir=%s)", config.mcp.bundle_output_dir)
 
     logger.info("✅ API service startup complete - ready to serve requests")
 
@@ -224,6 +235,8 @@ def create_app() -> FastAPI:
     app.include_router(schemas_router, prefix="/schemas", tags=["Schemas"])
     app.include_router(redfish_router, tags=["Redfish PolicyService"])
     app.include_router(health_router, tags=["health"])
+    app.include_router(mcp_router, tags=["MCP"])
+    app.include_router(llm_settings_router, prefix="/settings/llm", tags=["LLM Settings"])
 
     # Templates
     import os

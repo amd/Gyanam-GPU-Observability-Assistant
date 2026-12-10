@@ -1,0 +1,225 @@
+{% extends "base.html" %}
+
+{% block title %}Agent LLM Settings - GPU Metrics Collector{% endblock %}
+
+{% block content %}
+<style>
+    .test-result {
+        display: none;
+        padding: 10px 14px;
+        border-radius: 6px;
+        margin-top: 12px;
+        font-size: 0.9rem;
+        font-weight: 500;
+    }
+    .test-result.success {
+        background: #f0fdf4;
+        border: 1px solid #bbf7d0;
+        color: #166534;
+    }
+    .test-result.error {
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+        color: #991b1b;
+    }
+    .provider-hint {
+        font-family: monospace;
+        font-size: 0.82rem;
+        color: #64748b;
+        margin-top: 4px;
+        line-height: 1.6;
+    }
+    .grounded-notice {
+        background: #fffbeb;
+        border: 1px solid #fde68a;
+        border-radius: 8px;
+        padding: 14px 16px;
+        margin-bottom: 24px;
+        font-size: 0.9rem;
+        color: #92400e;
+    }
+    .section-divider {
+        border: none;
+        border-top: 1px solid #e2e8f0;
+        margin: 24px 0;
+    }
+</style>
+
+<div class="card">
+    <div class="card-header">
+        <h2>🤖 Agent LLM Settings</h2>
+    </div>
+
+    {% if saved %}
+    <div class="alert alert-success" style="margin: 16px 16px 0;">
+        Settings saved and agent reloaded. New settings are active immediately.
+        If the agent sidecar was unreachable, it will pick up the settings on its next restart.
+    </div>
+    {% endif %}
+
+    <div style="padding: 20px 24px 0;">
+        <div class="grounded-notice">
+            <strong>No LLM configured?</strong> The bundling agent runs in grounded-fallback mode —
+            it still assembles evidence bundles using a deterministic scope derived from the alert's
+            MessageId and origin. Configuring an LLM enables adaptive investigation: the agent calls
+            Gyanam's tools iteratively to determine the right evidence scope before collecting.
+        </div>
+
+        <p style="color: #475569; margin-bottom: 20px; font-size: 0.95rem;">
+            The agent supports any <strong>OpenAI-compatible endpoint</strong> via LiteLLM —
+            vLLM on ROCm (recommended for AMD Instinct, fully on-premise), Ollama, or cloud providers.
+            The API key is encrypted at rest using the same key that protects BMC credentials.
+        </p>
+
+        <form method="POST" action="/settings/llm" id="llm-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+            <div class="form-group">
+                <label for="model">Model *</label>
+                <input type="text" id="model" name="model" required
+                       value="{{ settings.model if settings else '' }}"
+                       placeholder="e.g., openai/meta-llama/Llama-3-70b-Instruct">
+                <div class="provider-hint">
+                    Provider is encoded in the model string — examples:<br>
+                    &nbsp;&nbsp;<code>openai/meta-llama/Llama-3-70b-Instruct</code> — vLLM on ROCm (set Base URL)<br>
+                    &nbsp;&nbsp;<code>ollama/llama3</code> — Ollama local<br>
+                    &nbsp;&nbsp;<code>gpt-4o</code> — OpenAI<br>
+                    &nbsp;&nbsp;<code>claude-3-5-sonnet-20241022</code> — Anthropic
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label for="base_url">Base URL <span style="color:#94a3b8; font-weight:400">(optional — required for vLLM / Ollama)</span></label>
+                <input type="text" id="base_url" name="base_url"
+                       value="{{ settings.base_url if settings and settings.base_url else '' }}"
+                       placeholder="e.g., http://rocm-server:8000/v1">
+                <small style="color: #64748b;">Leave empty for cloud providers (OpenAI, Anthropic).</small>
+            </div>
+
+            <div class="form-group">
+                <label for="api_key">API Key <span style="color:#94a3b8; font-weight:400">(leave blank to keep existing)</span></label>
+                <input type="password" id="api_key" name="api_key"
+                       value=""
+                       placeholder="{% if settings and settings.encrypted_api_key %}••••••••••••••••{% else %}sk-... or empty for no-auth / gateway endpoints{% endif %}">
+                {% if settings and settings.encrypted_api_key %}
+                <label style="display:flex; align-items:center; gap:8px; margin-top:6px; cursor:pointer; font-weight:400; font-size:0.88rem; color:#64748b;">
+                    <input type="checkbox" name="clear_api_key" value="true" style="width:14px; height:14px;">
+                    Clear saved API key
+                </label>
+                {% endif %}
+                <small style="color: #64748b; margin-top:4px; display:block;">
+                    Leave blank to retain the existing key. Check "Clear saved API key" to remove it.
+                    <strong>For AMD LLM Gateway / Azure APIM:</strong> leave blank (or clear) — the
+                    gateway authenticates via <code>Ocp-Apim-Subscription-Key</code> in Extra HTTP
+                    headers; a placeholder is injected automatically.
+                </small>
+            </div>
+
+            <div class="form-group">
+                <label for="extra_headers">Extra HTTP headers <span style="color:#94a3b8; font-weight:400">(optional — JSON object)</span></label>
+                <textarea id="extra_headers" name="extra_headers" rows="3"
+                          style="font-family: monospace; font-size: 0.88rem;"
+                          placeholder='{"Ocp-Apim-Subscription-Key": "your-key"}'>{{ settings.extra_headers_json if settings and settings.extra_headers_json else '' }}</textarea>
+                <div class="provider-hint">
+                    Use for gateway auth not expressible as a standard API key:<br>
+                    &nbsp;&nbsp;<code>{"Ocp-Apim-Subscription-Key": "..."}</code> — Azure API Management / AMD Nabu<br>
+                    &nbsp;&nbsp;<code>{"X-Tenant-ID": "...", "X-Correlation-ID": "..."}</code> — multi-tenant gateways<br>
+                    Leave empty for standard endpoints. Must be a JSON object with string keys and values.
+                </div>
+            </div>
+
+            <div class="form-row">
+                <div class="form-group">
+                    <label for="max_steps">Max investigation steps</label>
+                    <input type="number" id="max_steps" name="max_steps" min="1" max="50"
+                           value="{{ settings.max_steps if settings else 10 }}">
+                    <small style="color: #64748b;">Tool-calling iterations before fallback (1–50, default 10).</small>
+                </div>
+
+                <div class="form-group" style="display:flex; flex-direction:column; justify-content:flex-end; padding-bottom:4px;">
+                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:500;">
+                        <input type="checkbox" name="verify_ssl" value="true"
+                               {% if settings and settings.verify_ssl %}checked{% endif %}
+                               style="width:16px; height:16px;">
+                        Verify SSL certificates
+                    </label>
+                    <small style="color: #64748b; margin-top:4px;">Uncheck for self-signed certs (common on local vLLM).</small>
+                </div>
+            </div>
+
+            <hr class="section-divider">
+
+            <!-- Test connection -->
+            <div style="margin-bottom: 20px;">
+                <button type="button" id="test-btn" class="btn"
+                        style="background:#0891b2; color:white; margin-right:8px;">
+                    🔌 Test Connection
+                </button>
+                <span style="font-size:0.85rem; color:#64748b;">
+                    Sends a minimal request to verify the endpoint responds before saving.
+                </span>
+                <div id="test-result" class="test-result"></div>
+            </div>
+
+            <div style="display:flex; gap:12px; align-items:center;">
+                <button type="submit" class="btn btn-primary">Save Settings</button>
+                {% if settings %}
+                <span style="font-size:0.85rem; color:#64748b;">
+                    Last updated: {{ settings.updated_at.strftime('%Y-%m-%d %H:%M UTC') if settings.updated_at else '—' }}
+                </span>
+                {% endif %}
+            </div>
+        </form>
+    </div>
+</div>
+
+<script>
+document.getElementById('test-btn').addEventListener('click', async () => {
+    const btn = document.getElementById('test-btn');
+    const resultEl = document.getElementById('test-result');
+    const model = document.getElementById('model').value.trim();
+    const base_url = document.getElementById('base_url').value.trim();
+    const api_key = document.getElementById('api_key').value;
+    const verify_ssl = document.querySelector('[name=verify_ssl]').checked ? 'true' : 'false';
+    const extra_headers = document.getElementById('extra_headers').value.trim();
+
+    if (!model) {
+        resultEl.className = 'test-result error';
+        resultEl.textContent = 'Enter a model string before testing.';
+        resultEl.style.display = 'block';
+        return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = '⏳ Testing…';
+    resultEl.style.display = 'none';
+
+    try {
+        const form = new FormData();
+        form.append('model', model);
+        form.append('base_url', base_url);
+        form.append('api_key', api_key);
+        form.append('verify_ssl', verify_ssl);
+        form.append('extra_headers', extra_headers);
+
+        const resp = await fetch('/settings/llm/api/test', {method: 'POST', body: form});
+        const data = await resp.json();
+
+        if (resp.ok && data.ok) {
+            resultEl.className = 'test-result success';
+            resultEl.textContent = '✓ ' + (data.detail || 'Endpoint responded successfully.');
+        } else {
+            resultEl.className = 'test-result error';
+            resultEl.textContent = '✗ ' + (data.detail || 'Connection failed.');
+        }
+    } catch (e) {
+        resultEl.className = 'test-result error';
+        resultEl.textContent = '✗ Request failed: ' + e.message;
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '🔌 Test Connection';
+        resultEl.style.display = 'block';
+    }
+});
+</script>
+{% endblock %}

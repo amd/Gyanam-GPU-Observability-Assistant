@@ -114,10 +114,16 @@ collected_logs:
   cleanup_interval_hours: 6
   # Maximum concurrent log collection operations
   max_concurrent_collections: 5
-  # Timeout for task-based log collection (seconds) — longer than metric polling
-  task_timeout: 600
+  # Timeout for task-based log collection (seconds) — longer than metric polling.
+  # BMC diagnostic tasks (AllCPERs + tar) routinely take 10-15 minutes.
+  task_timeout: 1200
   # Timeout for downloading collected log bundles (seconds)
-  download_timeout: 600
+  download_timeout: 1200
+  # Per-target queue capacity for collections whose evidence differs from
+  # the in-flight one (bounded — never an unbounded backlog of BMC tasks)
+  collection_queue_size: 1
+  # Seconds a queued collection may wait before it is dropped as stale
+  collection_queue_ttl_seconds: 300
 
 parser:
   # Maximum recursion depth for JSON traversal in auto-discovery
@@ -295,6 +301,37 @@ policy:
   # Optional allow-list of Redfish MessageIds; empty = any at the above severity.
   trigger_message_ids: []
 
+agent:
+  # Bundle-callback integration: after a Critical/Warning alert is persisted,
+  # POST it to the agent sidecar (/investigate) so an evidence bundle is
+  # produced. Requires the agent container to be running. Without an LLM the
+  # agent falls back to a deterministic grounded scope, so no model is required
+  # to start producing bundles.
+  enabled: true
+  # Agent sidecar URL (collector -> agent on the monitoring network).
+  url: http://agent:8082
+  # Timeout for the /investigate POST (seconds).
+  timeout_seconds: 5
+
 logging:
   level: INFO
   format: "%(asctime)s UTC - %(name)s - %(levelname)s - %(message)s"
+
+
+mcp:
+  # External agent interface (customer Jira agent, Nabu skills, etc.).
+  # Served by the api container at POST /mcp once enabled. Disabled by default
+  # so the endpoint isn't discoverable when unused; enable per-deployment (or
+  # set MCP_ENABLED=true) rather than committing this to 'true' here.
+  enabled: false
+  # Where bundle.tar.gz files live (mounted bundle_data volume).
+  bundle_output_dir: /data/bundles
+  # Retention for how long ready bundles are listed (days).
+  bundle_ttl_days: 7
+  # When set (MCP_BUNDLE_URL_BASE env), get_bundle_path also returns a short-
+  # lived signed download_url for remote agents. Empty = same-host deployment
+  # where the path alone is sufficient.
+  bundle_url_base: ""
+  # TTL of that signed download URL (seconds). Deliberately short — the URL is
+  # a bearer token.
+  bundle_url_ttl_seconds: 300

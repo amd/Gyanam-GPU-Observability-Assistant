@@ -406,7 +406,7 @@ async def test_mark_eligible_cper_pending(repo):
 async def test_create_alerts_batch_integrity_fallback(repo, monkeypatch):
     now = datetime.now(UTC)
     ev = _mk(1, "dup", "Critical", now, "/e/dup")
-    assert await repo.create_alerts_batch([ev]) == 1  # seed row with real key
+    assert len(await repo.create_alerts_batch([ev])) == 1  # seed row with real key
 
     # Simulate a concurrent insert: force the pre-insert existence check to see
     # nothing, so the already-present dedup_key slips through to the INSERT and
@@ -420,7 +420,7 @@ async def test_create_alerts_batch_integrity_fallback(repo, monkeypatch):
     # Same event -> same real dedup_key -> unique collision on commit.
     inserted = await repo.create_alerts_batch([_mk(1, "dup", "Critical", now, "/e/dup")])
     monkeypatch.undo()
-    assert inserted == 0  # collision skipped, batch not lost
+    assert len(inserted) == 0  # collision skipped, batch not lost
     assert await repo.count_alerts() == 1
 
 

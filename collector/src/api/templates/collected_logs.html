@@ -1,11 +1,72 @@
 {% extends "base.html" %}
 
-{% block title %}Collected Logs - GPU Metrics Collector{% endblock %}
+{% block title %}Logs - GPU Metrics Collector{% endblock %}
 
 {% block content %}
-<div class="card">
-    <div class="card-header">
-        <h2>Collected Diagnostic Logs</h2>
+<style>
+    .tab-bar {
+        display: flex;
+        gap: 4px;
+        padding: 12px 16px 0;
+        border-bottom: 1px solid var(--border-color, #e2e8f0);
+        background: white;
+    }
+    .tab-btn {
+        padding: 8px 18px;
+        border: 1px solid transparent;
+        border-bottom: none;
+        border-radius: 6px 6px 0 0;
+        font-size: 0.9rem;
+        font-weight: 500;
+        cursor: pointer;
+        background: #f8fafc;
+        color: #64748b;
+        text-decoration: none;
+        position: relative;
+        bottom: -1px;
+    }
+    .tab-btn.active {
+        background: white;
+        color: #0891b2;
+        border-color: var(--border-color, #e2e8f0);
+        border-bottom-color: white;
+    }
+    .tab-btn:hover:not(.active) { background: #f1f5f9; color: #334155; }
+    .tier-badge {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 10px;
+        font-size: 0.78rem;
+        font-weight: 600;
+    }
+    .tier-full     { background: #dcfce7; color: #166534; }
+    .tier-partial  { background: #fef3c7; color: #92400e; }
+    .tier-grounded { background: #f1f5f9; color: #475569; }
+    .bundle-detail { font-size: 0.82rem; color: #64748b; margin-top: 2px; }
+    .hypothesis-cell {
+        max-width: 320px;
+        font-size: 0.82rem;
+        color: #475569;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+</style>
+
+<div class="card" style="padding: 0;">
+    <!-- Tab bar -->
+    <div class="tab-bar">
+        <a href="/logs?tab=logs" class="tab-btn {% if tab == 'logs' %}active{% endif %}">
+            📋 Diagnostic Logs
+        </a>
+        <a href="/logs?tab=bundles" class="tab-btn {% if tab == 'bundles' %}active{% endif %}">
+            📦 Evidence Bundles
+        </a>
+    </div>
+
+    {% if tab == 'logs' %}
+    <div style="display:flex; justify-content:space-between; align-items:center; padding:12px 16px;">
+        <h2 style="margin:0; font-size:1.1rem;">Collected Diagnostic Logs</h2>
         <button class="btn btn-primary" onclick="collectAllLogs()">Collect All Logs</button>
     </div>
 
@@ -52,7 +113,11 @@
                 <td style="font-family: monospace; font-size: 0.85rem;">{{ log.filename }}</td>
                 <td>
                     {% if log.file_size_bytes %}
-                        {{ "%.1f"|format(log.file_size_bytes / 1024 / 1024) }} MB
+                        {% if log.file_size_bytes < 1024 * 1024 %}
+                            {{ "%.1f"|format(log.file_size_bytes / 1024) }} KB
+                        {% else %}
+                            {{ "%.1f"|format(log.file_size_bytes / 1024 / 1024) }} MB
+                        {% endif %}
                     {% else %}
                         -
                     {% endif %}
@@ -108,10 +173,213 @@
         <p>Use the "Collect Logs" button on the Targets page or "Collect All Logs" above to get started.</p>
     </div>
     {% endif %}
+
+    {% elif tab == 'bundles' %}
+    <!-- ── Evidence Bundles Tab ── -->
+    <div style="padding:12px 16px 0;">
+        <h2 style="margin:0 0 4px; font-size:1.1rem;">Evidence Bundles</h2>
+        <p style="margin:0 0 12px; font-size:0.85rem; color:#64748b;">
+            Bundles are assembled automatically when Critical or Warning alerts fire.
+            Each bundle contains decoded CPER, raw BMC alert, diagnostic log tar.gz,
+            scoped telemetry, and a manifest recording the agent's reasoning.
+        </p>
+    </div>
+
+    {% if total is defined and total > page_size %}
+    <div style="display:flex; gap:12px; padding:8px 16px; align-items:center; justify-content:space-between; font-size:0.8rem; color:#64748b; border-bottom:1px solid var(--border-color,#e2e8f0);">
+        <span>Showing {{ offset + 1 }}–{{ offset + bundles|length }} of {{ total }}</span>
+        <span>
+            {% if has_prev %}<a href="/logs?tab=bundles&offset={{ prev_offset }}" class="btn btn-sm">← Newer</a>{% endif %}
+            {% if has_next %}<a href="/logs?tab=bundles&offset={{ next_offset }}" class="btn btn-sm">Older →</a>{% endif %}
+        </span>
+    </div>
+    {% endif %}
+
+    {% if bundles %}
+    <div style="padding:0 16px 16px;">
+        <!-- Search -->
+        <div style="display:flex; gap:12px; padding:12px 0 8px; align-items:center;">
+            <input type="text" id="bundle-search" placeholder="🔍 Search by node..."
+                   style="flex:1; max-width:300px; padding:6px 12px; border:1px solid var(--border-color,#e2e8f0); border-radius:6px; font-size:0.875rem;"
+                   oninput="filterBundles()">
+            <span id="bundle-filter-count" style="font-size:0.8rem; color:#64748b;"></span>
+        </div>
+        <table>
+            <thead>
+                <tr>
+                    <th>Node</th>
+                    <th>Status</th>
+                    <th>Confidence</th>
+                    <th>Evidence window</th>
+                    <th>Hypothesis</th>
+                    <th>Size</th>
+                    <th>Created</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody id="bundles-tbody">
+            {% for b in bundles %}
+            <tr class="bundle-row" data-node="{{ b.node|lower }}">
+                <td>
+                    <strong>{{ b.node }}</strong>
+                    <div class="bundle-detail">alert #{{ b.alert_id }}</div>
+                </td>
+                <td>
+                    {% if b.status == 'complete' %}
+                        <span class="status status-success">Complete</span>
+                    {% elif b.status == 'partial' %}
+                        <span class="status" style="background:#fef3c7;color:#92400e;">Partial</span>
+                    {% elif b.status == 'assembling' %}
+                        <span class="status status-pending">Assembling</span>
+                    {% elif b.status == 'pending' %}
+                        <span class="status status-pending">Pending</span>
+                    {% elif b.status == 'failed' %}
+                        <span class="status status-error">Failed</span>
+                    {% elif b.status == 'grounded' %}
+                        <span class="status" style="background:#f1f5f9;color:#475569;">Grounded</span>
+                    {% else %}
+                        <span class="status status-pending">{{ b.status }}</span>
+                    {% endif %}
+                </td>
+                <td>
+                    {% if b.agent_confidence_tier == 'full' %}
+                        <span class="tier-badge tier-full">full</span>
+                    {% elif b.agent_confidence_tier == 'partial' %}
+                        <span class="tier-badge tier-partial">partial</span>
+                    {% elif b.agent_confidence_tier == 'grounded' %}
+                        <span class="tier-badge tier-grounded">grounded</span>
+                    {% else %}
+                        <span style="color:#94a3b8; font-size:0.82rem;">—</span>
+                    {% endif %}
+                    {% if b.dme_enrichment_available %}
+                        <span title="DME metrics included" style="margin-left:4px; font-size:0.78rem; color:#0891b2;">DME</span>
+                    {% endif %}
+                </td>
+                <td style="font-size:0.82rem; white-space:nowrap;">
+                    {% if b.window_start and b.window_end %}
+                        {{ b.window_start.strftime('%m-%d %H:%M') }}
+                        <span style="color:#94a3b8;">→</span>
+                        {{ b.window_end.strftime('%H:%M') }}
+                    {% else %}
+                        <span style="color:#94a3b8;">—</span>
+                    {% endif %}
+                </td>
+                <td>
+                    {% if b.manifest and b.manifest.hypothesis %}
+                        <div class="hypothesis-cell" title="{{ b.manifest.hypothesis }}">
+                            {{ b.manifest.hypothesis }}
+                        </div>
+                    {% else %}
+                        <span style="color:#94a3b8; font-size:0.82rem;">—</span>
+                    {% endif %}
+                </td>
+                <td style="font-size:0.82rem; white-space:nowrap;">
+                    {% if b.size_bytes %}
+                        {% if b.size_bytes < 1024 * 1024 %}
+                            {{ "%.1f"|format(b.size_bytes / 1024) }} KB
+                        {% else %}
+                            {{ "%.1f"|format(b.size_bytes / 1024 / 1024) }} MB
+                        {% endif %}
+                    {% else %}
+                        —
+                    {% endif %}
+                </td>
+                <td style="font-size:0.82rem; white-space:nowrap;">
+                    {{ b.created_at.strftime('%Y-%m-%d %H:%M') if b.created_at else '—' }}
+                </td>
+                <td class="actions">
+                    {% if b.manifest %}
+                    <button class="btn btn-sm"
+                            onclick="showManifest({{ b.id }})"
+                            style="background:#0891b2;color:white;">
+                        Manifest
+                    </button>
+                    {% endif %}
+                    {% if b.bundle_path and b.status in ['complete', 'partial'] %}
+                    <a href="/logs/api/bundles/{{ b.id }}/download"
+                       class="btn btn-success btn-sm">Download</a>
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    <!-- Manifest modal -->
+    <div id="manifest-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.5); z-index:1000; align-items:center; justify-content:center;">
+        <div style="background:white; border-radius:8px; width:90%; max-width:800px; max-height:85vh; display:flex; flex-direction:column;">
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:14px 18px; border-bottom:1px solid #e2e8f0;">
+                <h3 style="margin:0; font-size:1rem;">Bundle Manifest</h3>
+                <button onclick="closeManifest()" style="background:none; border:none; font-size:1.4rem; cursor:pointer; color:#64748b;">×</button>
+            </div>
+            <div id="manifest-body" style="padding:16px 18px; overflow-y:auto; flex:1; font-family:monospace; font-size:0.82rem; white-space:pre-wrap; background:#f8fafc; border-radius:0 0 8px 8px;">
+            </div>
+        </div>
+    </div>
+
+    {% else %}
+    <div class="empty-state" style="padding:40px;">
+        <p>No evidence bundles yet.</p>
+        <p style="font-size:0.85rem; color:#64748b;">
+            Bundles are assembled automatically when Critical or Warning alerts fire
+            and the agent sidecar is running.
+            {% if not bundles %}
+            Check that the agent container is healthy and that LLM settings are configured
+            at <a href="/settings/llm">⚙️ Settings → 🤖 Agent LLM</a>.
+            {% endif %}
+        </p>
+    </div>
+    {% endif %}
+
+    {% endif %}
 </div>
 {% endblock %}
 
 {% block extra_scripts %}
+<script>
+// ── Bundle tab ──
+function filterBundles() {
+    var search = document.getElementById('bundle-search').value.toLowerCase();
+    var rows = document.querySelectorAll('.bundle-row');
+    var count = 0;
+    rows.forEach(function(row) {
+        var match = !search || row.getAttribute('data-node').indexOf(search) !== -1;
+        row.style.display = match ? '' : 'none';
+        if (match) count++;
+    });
+    var el = document.getElementById('bundle-filter-count');
+    if (el) el.textContent = search ? count + ' of ' + rows.length + ' match' : '';
+}
+
+var _manifests = {};
+
+async function showManifest(bundleId) {
+    var modal = document.getElementById('manifest-modal');
+    var body  = document.getElementById('manifest-body');
+    modal.style.display = 'flex';
+    body.textContent = 'Loading…';
+
+    if (!_manifests[bundleId]) {
+        try {
+            var r = await fetch('/logs/api/bundles/' + bundleId + '/manifest');
+            _manifests[bundleId] = await r.json();
+        } catch(e) {
+            body.textContent = 'Failed to load manifest: ' + e.message;
+            return;
+        }
+    }
+    body.textContent = JSON.stringify(_manifests[bundleId], null, 2);
+}
+
+function closeManifest() {
+    document.getElementById('manifest-modal').style.display = 'none';
+}
+
+document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') closeManifest();
+});
+</script>
 <script>
     function filterLogs() {
         var search = document.getElementById('search-input').value.toLowerCase();
