@@ -142,8 +142,10 @@ class CollectedLogsConfig(BaseModel):
     retention_days: int = 30
     cleanup_interval_hours: int = 6
     max_concurrent_collections: int = 5
-    task_timeout: int = 600  # 10 minutes — log collection can be slow
-    download_timeout: int = 600
+    task_timeout: int = 1200  # 20 minutes — BMC diagnostic tasks can take 10-15 min
+    download_timeout: int = 1200
+    collection_queue_size: int = 1  # bounded per-target queue (see LogCollector)
+    collection_queue_ttl_seconds: int = 300  # drop stale queued collections
 
 
 class SSEConfig(BaseModel):
@@ -406,6 +408,29 @@ class ShardConfig(BaseModel):
         return self
 
 
+class MCPConfig(BaseModel):
+    """MCP server configuration (external agent interface)."""
+
+    enabled: bool = False
+    bundle_output_dir: str = "/data/bundles"
+    bundle_ttl_days: int = 7
+    # When set, get_bundle_path also returns a short-lived signed download_url
+    # (MCP_BUNDLE_URL_BASE). Empty (default) = same-host deployment: only the
+    # local filesystem path is returned, as before.
+    bundle_url_base: str = ""
+    # TTL for the signed download URL (seconds). Kept deliberately short — the
+    # URL is a bearer token.
+    bundle_url_ttl_seconds: int = 300
+
+
+class AgentConfig(BaseModel):
+    """Agent sidecar configuration."""
+
+    enabled: bool = False
+    url: str = "http://agent:8082"
+    timeout_seconds: int = 5
+
+
 class AppConfig(BaseModel):
     """Main application configuration."""
 
@@ -423,6 +448,8 @@ class AppConfig(BaseModel):
     inventory: InventoryConfig = Field(default_factory=InventoryConfig)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     sharding: ShardConfig = Field(default_factory=ShardConfig)
+    mcp:   MCPConfig   = Field(default_factory=MCPConfig)
+    agent: AgentConfig = Field(default_factory=AgentConfig)
 
 
 class Settings(BaseSettings):
@@ -457,6 +484,14 @@ class Settings(BaseSettings):
     # UI_PASSWORD is bcrypt-hashed at load; UI_USERNAME overrides the admin name.
     ui_username: str = ""
     ui_password: str = ""
+
+    # Bundle download URL base for the presigned MCP handoff (MCP_BUNDLE_URL_BASE).
+    mcp_bundle_url_base: str = ""
+    mcp_bundle_url_ttl_seconds: int = 300
+    # Master switch for the external MCP endpoint (MCP_ENABLED). The env var is
+    # read explicitly in load_config (not via pydantic) so an unset env var never
+    # overrides the config.yaml default with False.
+    mcp_enabled: bool = False
 
     # Database
     database_url: str = "sqlite:///data/targets.db"
@@ -552,6 +587,19 @@ def load_config() -> tuple[AppConfig, Settings]:
                 settings.collector_balance,
                 app_config.sharding.balance,
             )
+
+    # MCP_ENABLED env override — explicit on-value flips the YAML default.
+    # An unset/empty var keeps the config.yaml default, matching how the
+    # presigned-URL overrides are handled (unset keeps the YAML value).
+    if os.environ.get("MCP_ENABLED", "").strip().lower() in ("1", "true", "yes", "on"):
+        app_config.mcp.enabled = True
+
+    # Bundle download URL base for the presigned MCP handoff. Empty = same-host
+    # path-only mode (no download_url returned).
+    if settings.mcp_bundle_url_base:
+        app_config.mcp.bundle_url_base = settings.mcp_bundle_url_base.rstrip("/")
+    if settings.mcp_bundle_url_ttl_seconds > 0:
+        app_config.mcp.bundle_url_ttl_seconds = settings.mcp_bundle_url_ttl_seconds
 
     # UI credentials from environment take precedence over config.yaml. Hashing
     # UI_PASSWORD here lets operators set a real password without committing a

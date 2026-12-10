@@ -22,6 +22,7 @@
 from .alerts import router as alerts_router
 from .datahall import router as datahall_router
 from .health import router as health_router
+from .llm_settings import router as llm_settings_router
 from .logs import router as logs_router
 from .redfish import router as redfish_router
 from .schemas import router as schemas_router
@@ -35,4 +36,5 @@ __all__ = [
     "logs_router",
     "alerts_router",
     "redfish_router",
+    "llm_settings_router",
 ]

@@ -26,6 +26,36 @@ def _sub(webhook_url: str = "http://collector:8081/redfish-webhook/1"):
 # ---- create_subscription ------------------------------------------------
 
 
+async def test_reconcile_deletes_disabled_matching_subscription(httpx_mock):
+    """A disabled subscription for our destination must be deleted, not adopted."""
+    sub = _sub()
+    member = {"@odata.id": "/redfish/v1/EventService/Subscriptions/99"}
+    httpx_mock.add_response(
+        method="GET",
+        url=SUBS_URL,
+        status_code=200,
+        json={"Members": [member]},
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{SUBS_URL}/99",
+        status_code=200,
+        json={
+            "Id": "99",
+            "Context": "target_1",
+            "Destination": "http://collector:8081/redfish-webhook/1",
+            "Status": {"State": "Disabled"},
+        },
+    )
+    httpx_mock.add_response(method="DELETE", url=f"{SUBS_URL}/99", status_code=204)
+    adopted = await sub._reconcile_by_context()
+    assert adopted is False
+    assert sub.subscription_id is None
+    # The DELETE request for the disabled orphan must have been issued.
+    methods = [r.method for r in httpx_mock.get_requests()]
+    assert "DELETE" in methods
+
+
 async def test_create_subscription_success_200_default_location(httpx_mock):
     # 200 (not 201) and no Location header -> URL is synthesized from the Id.
     httpx_mock.add_response(method="POST", url=SUBS_URL, status_code=200, json={"Id": "42"})

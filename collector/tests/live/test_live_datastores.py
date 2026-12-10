@@ -72,10 +72,10 @@ async def test_postgres_alert_dedup_dialect(tmp_path):
 
         a, b = _alert("SMOKE.A", "first"), _alert("SMOKE.B", "second")
         # Two distinct alerts -> both inserted.
-        assert await repo.create_alerts_batch([a, b]) == 2
+        assert len(await repo.create_alerts_batch([a, b])) == 2
         # Re-submitting an identical alert -> deduped by the unique index
         # (the real PostgreSQL conflict path), nothing new inserted.
-        assert await repo.create_alerts_batch([a]) == 0
+        assert len(await repo.create_alerts_batch([a])) == 0
         assert await repo.count_alerts(target_id=_SYNTH_TARGET) == 2
     finally:
         # Always clean up the synthetic rows.

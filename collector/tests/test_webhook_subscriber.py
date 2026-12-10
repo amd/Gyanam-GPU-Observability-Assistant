@@ -131,6 +131,56 @@ async def test_verify_subscription(httpx_mock):
     assert await s.verify_subscription() is True
 
 
+def test_is_enabled_subscription_accepts_healthy():
+    sub = _sub()
+    assert sub._is_enabled_subscription({"Status": {"State": "Enabled"}}) is True
+    assert sub._is_enabled_subscription({}) is True
+    assert (
+        sub._is_enabled_subscription(
+            {"Oem": {"Supermicro": {"EnableSubscription": True}}}
+        )
+        is True
+    )
+
+
+def test_is_enabled_subscription_rejects_disabled():
+    sub = _sub()
+    assert (
+        sub._is_enabled_subscription({"Status": {"State": "Disabled"}}) is False
+    )
+    assert (
+        sub._is_enabled_subscription({"Oem": {"Supermicro": {"EnableSubscription": False}}})
+        is False
+    )
+
+
+async def test_verify_subscription_disabled_returns_false(httpx_mock):
+    s = _sub()
+    s._subscription_url = f"{SUBS_URL}/7"
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{SUBS_URL}/7",
+        status_code=200,
+        json={"Status": {"State": "Disabled"}},
+    )
+    assert await s.verify_subscription() is False
+
+
+async def test_verify_subscription_missing_returns_false():
+    s = _sub()
+    s._subscription_url = None
+    assert await s.verify_subscription() is False
+
+
+async def test_create_subscription_sends_enable_flag(httpx_mock):
+    httpx_mock.add_response(method="POST", url=SUBS_URL, status_code=201, json={"Id": "8"})
+    sub = _sub()
+    await sub.create_subscription()
+    import json as _json
+    body = _json.loads(httpx_mock.get_requests()[0].read())
+    assert body["Oem"]["Supermicro"]["EnableSubscription"] is True
+
+
 def test_parse_webhook_event_filters_and_args():
     s = _sub()
     events = {

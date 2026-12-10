@@ -82,6 +82,14 @@ The GPU Observability Assistant provides:
     webhook fallback), and a robust CSV export pipeline with
     pre-flight count, chunking, retry, and server-side aggregation
     for sharing evidence with engineering.
+-   **Agentic evidence bundling** — when an alert fires, an optional
+    investigation agent queries GYANAM's evidence tools (CPER status,
+    alert history, sensor availability, metric history, fleet
+    snapshot), decides what evidence would aid an FA engineer, and
+    assembles a time-boxed evidence bundle (telemetry CSV + alert +
+    baseline + diagnostic tar) with a hypothesis and investigation
+    trail. No LLM is required — without one, the agent degrades to a
+    deterministic grounded scope derived from the alert metadata.
 -   **Standards-only data plane** — DMTF Redfish + OCP-aligned schemas,
     no proprietary agents on the host.
 -   **On-premise deployment** — runs entirely inside the customer's
@@ -110,6 +118,8 @@ What works today for cluster-wide and fleet-wide debug and observability:
 | **Fleet outlier detection** | Dashboard surfacing hot GPUs, high-power consumers, and thermal imbalance across the fleet |
 | **Alerting** | Real-time SSE / webhook alert subscriptions with severity routing and history |
 | **On-demand diagnostic logs** | Per-target log-bundle collection, download, and sharing for debug / RMA |
+| **Agentic evidence bundling** | Agent investigates an alert via read-only evidence tools and emits a `BundleSpec` (confidence: full / partial / grounded); collector executes it into a manifest + telemetry CSV + baseline + alert evidence, with the agent's reasoning trail preserved |
+| **Evidence-bundle access (MCP)** | Read-only MCP tools to list bundles, read manifests, and fetch paths or short-lived HMAC pre-signed download URLs — for remote agents (e.g. attaching evidence to a Jira ticket) without sharing the bundle volume |
 | **Debug-evidence export** | CSV export pipeline with pre-flight count, chunking, retry, and server-side aggregation |
 | **Redfish interop profile** | A DMTF [DSP0272](https://www.dmtf.org/dsp/DSP0272) profile ([`profiles/`](profiles/)) declaring the **minimal set of Redfish APIs a system must support to onboard into GYANAM** — vendors can self-test conformance with the DMTF Redfish-Interop-Validator |
 | **Security posture** | SSRF/CSRF protection, bcrypt auth, Fernet-encrypted credentials, path-traversal protection, CodeQL-scanned (see [`docs/CODEQL_REPORT.md`](docs/CODEQL_REPORT.md)) |
@@ -123,7 +133,8 @@ short path; the full guide is in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ```bash
 ./gyanam.sh init     # one-time: generates .env (save the printed credentials)
-./gyanam.sh start    # boots all five containers
+./gyanam.sh start    # boots all services (api, collector, influxdb, postgres, grafana,
+                     #   plus the agent sidecar)
 ```
 
 | Service | URL | Default Credentials |

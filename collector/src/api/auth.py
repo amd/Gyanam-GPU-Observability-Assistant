@@ -90,6 +90,47 @@ def _get_session_secret() -> bytes:
     return hashlib.sha256(f"session-{settings.encryption_key}".encode()).digest()
 
 
+def mint_bundle_download_token(bundle_id: int, *, ttl_seconds: int = 300) -> str:
+    """Mint a short-lived, single-bundle signed download token.
+
+    Format: {bundle_id}:{expiry}:{hmac_signature} — same HMAC scheme as
+    session cookies, bound to one bundle and expiring quickly. The token is a
+    bearer credential: treat the resulting URL like a password.
+    """
+    expiry = int(time.time()) + max(ttl_seconds, 60)
+    payload = f"{bundle_id}:{expiry}"
+    signature = hmac.new(_get_session_secret(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}:{signature}"
+
+
+def validate_bundle_download_token(token: str, bundle_id: int) -> bool:
+    """Validate a bundle download token against the expected bundle_id.
+
+    Returns True only if the signature matches AND the token hasn't expired.
+    """
+    if not token:
+        return False
+    parts = token.rsplit(":", 2)
+    if len(parts) != 3:
+        return False
+    token_bundle_str, expiry_str, signature = parts
+
+    # Bind to the requested bundle — a token can't be replayed on a different one.
+    if token_bundle_str != str(bundle_id):
+        return False
+
+    payload = f"{token_bundle_str}:{expiry_str}"
+    expected = hmac.new(_get_session_secret(), payload.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        return False
+
+    try:
+        expiry = int(expiry_str)
+    except ValueError:
+        return False
+    return time.time() <= expiry
+
+
 def is_valid_bcrypt_hash(hash_string: str) -> bool:
     """Check if a string is a valid bcrypt hash.
 

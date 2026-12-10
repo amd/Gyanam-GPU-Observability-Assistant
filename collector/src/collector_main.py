@@ -71,6 +71,56 @@ logger = logging.getLogger(__name__)
 _PROCESSOR_DRAIN_TIMEOUT_S = 15.0
 
 
+def _auto_detect_webhook_host(bmc_hosts: list[str], port: int = 8081) -> str | None:
+    """Return the local IP address routable to the BMC network.
+
+    Uses a UDP connect (no packet sent) to let the OS resolve which local
+    interface would be used to reach each BMC. Returns the first IP found, or
+    None if all BMC addresses are unreachable / no targets exist.
+
+    This is called only when ALERT_WEBHOOK_BASE_URL is not explicitly set, so
+    customers who run on DHCP or change host IPs never need to touch .env.
+    """
+    import socket
+
+    for host in bmc_hosts:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(0.1)
+                s.connect((host, 80))
+                ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+        except OSError:
+            continue
+    return None
+
+
+def _make_bundle_callback(config):
+    """Return an async bundle_callback that POSTs to the agent sidecar.
+
+    Called by AlertManager._write_batch after a Critical/Warning alert is
+    persisted. Fires and forgets — exceptions never propagate to the batch
+    processor.
+    """
+    import httpx
+
+    agent_url = config.agent.url.rstrip("/")
+    timeout   = config.agent.timeout_seconds
+
+    async def _bundle_callback(alert_id: int, severity: str) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                await client.post(
+                    f"{agent_url}/investigate",
+                    json={"alert_id": alert_id, "severity": severity, "node": "unknown"},
+                )
+        except Exception as exc:
+            logger.debug("Bundle callback HTTP call failed for alert %d: %s", alert_id, exc)
+
+    return _bundle_callback
+
+
 async def _init_sharding(config, settings, repository, collector_id):
     """Claim this collector's target slice and emit operability warnings.
 
@@ -1117,6 +1167,12 @@ async def run_collector():
                 download_timeout=config.collected_logs.download_timeout,
                 collect_endpoint=config.redfish.collect_endpoint,
                 collect_body=config.redfish.collect_body,
+                collection_queue_size=getattr(
+                    config.collected_logs, "collection_queue_size", None
+                ),
+                collection_queue_ttl_seconds=getattr(
+                    config.collected_logs, "collection_queue_ttl_seconds", None
+                ),
             )
             policy_engine = PolicyEngine(repository, policy_log_collector, config.policy)
             logger.info(
@@ -1124,6 +1180,38 @@ async def run_collector():
                 config.policy.operating_mode,
                 config.policy.rearm_seconds,
             )
+
+        # Auto-detect webhook host IP when ALERT_WEBHOOK_BASE_URL is not set.
+        # Resolves the routing interface toward the BMC network so the webhook
+        # URL is always correct even if the host IP changes (DHCP, moves, etc.).
+        # Only runs when the configured URL is still the default loopback value.
+        if (
+            config.alerts.enabled
+            and config.alerts.enable_webhook_fallback
+            and any(h in config.alerts.webhook_base_url for h in ("localhost", "127.0.0.1"))
+        ):
+            try:
+                targets = await repository.get_all_targets(enabled_only=True)
+                bmc_hosts = [t.host for t in targets if t.host]
+                detected = _auto_detect_webhook_host(bmc_hosts)
+                if detected:
+                    old_url = config.alerts.webhook_base_url
+                    config.alerts.webhook_base_url = old_url.replace(
+                        "localhost", detected, 1
+                    ).replace("127.0.0.1", detected, 1)
+                    logger.info(
+                        "Auto-detected webhook host IP %s → webhook_base_url=%s "
+                        "(set ALERT_WEBHOOK_BASE_URL to override)",
+                        detected,
+                        config.alerts.webhook_base_url,
+                    )
+                else:
+                    logger.warning(
+                        "Could not auto-detect webhook host IP (no reachable BMC targets). "
+                        "Set ALERT_WEBHOOK_BASE_URL to a collector IP reachable from the BMC network."
+                    )
+            except Exception as e:
+                logger.warning("Webhook host auto-detection failed: %s", e)
 
         # Initialize and start Alert Manager
         alert_manager = None
@@ -1167,11 +1255,14 @@ async def run_collector():
                 cper_decode_timeout=config.alerts.cper_decode_timeout,
                 cper_max_bytes=config.alerts.cper_max_bytes,
                 cper_convert_path=config.alerts.cper_convert_path,
+                bundle_callback=_make_bundle_callback(config) if config.agent.enabled else None,
             )
             await alert_manager.start()
             logger.info(
                 f"Alert Manager started (subscriptions: enabled, batch: {config.alerts.batch_size})"
             )
+            if config.agent.enabled:
+                logger.info("Bundle callback registered → agent sidecar at %s", config.agent.url)
         else:
             logger.info("Alert Manager disabled in configuration")
 
@@ -1299,22 +1390,9 @@ def run():
     if not settings.influxdb_token:
         logger.warning("INFLUXDB_TOKEN not set, InfluxDB writes will fail")
 
-    # Warn when the webhook fallback is enabled but points at a loopback address:
-    # a BMC can't POST alerts to the collector's localhost, so targets that don't
-    # support SSE silently get no alert coverage. Operators must set a routable
-    # ALERT_WEBHOOK_BASE_URL for the fallback to actually work.
-    if (
-        config.alerts.enabled
-        and config.alerts.enable_webhook_fallback
-        and any(h in config.alerts.webhook_base_url for h in ("localhost", "127.0.0.1"))
-    ):
-        logger.warning(
-            "Alert webhook fallback is enabled but webhook_base_url is loopback "
-            "(%s); BMCs cannot reach it, so SSE-incapable targets will have NO "
-            "alert coverage. Set ALERT_WEBHOOK_BASE_URL to a collector address "
-            "reachable from the BMC network.",
-            config.alerts.webhook_base_url,
-        )
+    # Note: loopback webhook_base_url is handled inside run_collector after
+    # targets are available — auto-detection picks the correct host IP then.
+    # A warning is emitted there if detection fails.
 
     # Run the collector service
     try:

@@ -38,10 +38,12 @@ from ..util.timeutil import to_naive_utc as _to_naive_utc
 from .models import (
     Alert,
     AlertBase,
+    AgentSettings,
     Base,
     CollectedLog,
     CollectorSlot,
     CollectorStats,
+    EvidenceBundle,
     HeatmapSnapshot,
     LogCursor,
     ShardLease,
@@ -436,6 +438,12 @@ class TargetRepository:
             result = await session.execute(select(Target).where(Target.host == host))
             return result.scalar_one_or_none()  # type: ignore[no-any-return]
 
+    async def get_target_by_name(self, name: str) -> Target | None:
+        """Get a target by name (exact match)."""
+        async with self.session_factory() as session:
+            result = await session.execute(select(Target).where(Target.name == name))
+            return result.scalar_one_or_none()  # type: ignore[no-any-return]
+
     async def get_all_targets(self, enabled_only: bool = False) -> list[Target]:
         """Get all targets, optionally filtered by enabled status."""
         async with self.session_factory() as session:
@@ -783,6 +791,42 @@ class TargetRepository:
         if target.encrypted_token:
             return self.encryption.decrypt(target.encrypted_token)
         return None
+
+    async def get_agent_settings(self) -> AgentSettings | None:
+        """Return the singleton LLM settings row, or None when unconfigured.
+
+        Falls back to ``None`` when the table hasn't been created yet (the
+        auto-migration runs on startup, so an old API reading a newer database
+        or vice versa should degrade gracefully).
+        """
+        async with self.session_factory() as session:
+            result = await session.execute(select(AgentSettings).where(AgentSettings.id == 1))
+            return result.scalar_one_or_none()
+
+    async def set_agent_settings(
+        self,
+        *,
+        model: str,
+        base_url: str | None,
+        encrypted_api_key: str,
+        verify_ssl: bool,
+        max_steps: int,
+        extra_headers_json: str | None = None,
+    ) -> AgentSettings:
+        """Create or update the singleton LLM settings row (id=1)."""
+        async with self.session_factory() as session:
+            row = await session.get(AgentSettings, 1)
+            if row is None:
+                row = AgentSettings(id=1)
+                session.add(row)
+            row.model = model
+            row.base_url = base_url
+            row.encrypted_api_key = encrypted_api_key
+            row.verify_ssl = verify_ssl
+            row.max_steps = max_steps
+            row.extra_headers_json = extra_headers_json
+            await session.commit()
+            return row
 
     def get_target_tags(self, target: Target) -> dict:
         """Get the tags dictionary for a target."""
@@ -1520,14 +1564,17 @@ class TargetRepository:
     # Alert Management
     # ========================================================================
 
-    async def create_alerts_batch(self, alerts: list) -> int:
+    async def create_alerts_batch(self, alerts: list) -> list[int]:
         """Persist a batch of AlertEvent objects, skipping duplicates.
 
         Args:
             alerts: List of AlertEvent objects from alert_subscriber
 
         Returns:
-            Number of NEW rows actually inserted.
+            List of DB-assigned IDs for NEW rows actually inserted.
+            Deduplicated alerts are not included. Empty list when nothing
+            was inserted. IDs are needed by downstream callbacks (e.g. the
+            bundle agent) to query alert evidence by alert_id.
 
         Dedup is enforced by ``Alert.dedup_key`` (unique index). Rather than a
         dialect-specific upsert, we filter out keys that already exist and then
@@ -1536,7 +1583,7 @@ class TargetRepository:
         consumer (one writer); the unique index remains a defensive backstop.
         """
         if not alerts:
-            return 0
+            return []
 
         # Build candidate rows, collapsing duplicates within this batch.
         rows: list[dict] = []
@@ -1588,7 +1635,7 @@ class TargetRepository:
                 )
 
         if not rows:
-            return 0
+            return []
 
         async with self.alert_session_factory() as session:
             # Filter out keys already persisted. Chunk the IN() to stay well
@@ -1604,26 +1651,30 @@ class TargetRepository:
 
             new_rows = [r for r in rows if r["dedup_key"] not in existing]
             if not new_rows:
-                return 0
+                return []
 
             try:
-                session.add_all([Alert(**r) for r in new_rows])
+                new_alerts = [Alert(**r) for r in new_rows]
+                session.add_all(new_alerts)
                 await session.commit()
-                return len(new_rows)
+                # ORM populates .id on each object after commit.
+                return [a.id for a in new_alerts]
             except IntegrityError:
                 # A concurrent writer inserted an overlapping dedup_key between
                 # our existence check and this commit. Rather than lose the whole
                 # batch, re-insert row-by-row and skip only the true collisions.
                 await session.rollback()
-                inserted = 0
+                inserted_ids: list[int] = []
                 for r in new_rows:
                     try:
+                        obj = Alert(**r)
                         async with session.begin():
-                            session.add(Alert(**r))
-                        inserted += 1
+                            session.add(obj)
+                        await session.refresh(obj)
+                        inserted_ids.append(obj.id)
                     except IntegrityError:
                         await session.rollback()
-                return inserted
+                return inserted_ids
 
     async def alert_source_seen(self, target_id: int, source_id: str) -> bool:
         """Whether a timestamp-less baseline entry is already stored.
@@ -2149,3 +2200,134 @@ class TargetRepository:
                         existing.last_created = last_created
                         existing.updated_at = _to_naive_utc(datetime.now(UTC))
                         await session2.commit()
+
+    async def get_baseline_snapshot(self, target_id: int) -> list[dict]:
+        """Return the baseline high-water marks for a target.
+
+        Returns one entry per log collection URI that has been pulled for this
+        target, recording the newest LogEntry.Created timestamp seen. Included
+        in the evidence bundle as context showing what standing BMC conditions
+        were known at the time of collection.
+        """
+        async with self.alert_session_factory() as session:
+            result = await session.execute(
+                select(LogCursor.entries_uri, LogCursor.last_created)
+                .where(LogCursor.target_id == target_id)
+                .order_by(LogCursor.entries_uri)
+            )
+            return [
+                {
+                    "entries_uri":  row.entries_uri,
+                    "last_created": row.last_created.isoformat()
+                    if row.last_created else None,
+                }
+                for row in result.all()
+            ]
+
+    async def get_all_bundles(
+        self, limit: int = 200, offset: int = 0
+    ) -> list[EvidenceBundle]:
+        """Return evidence bundles, newest first."""
+        async with self.alert_session_factory() as session:
+            result = await session.execute(
+                select(EvidenceBundle)
+                .order_by(EvidenceBundle.created_at.desc())
+                .limit(min(max(1, limit), 500))
+                .offset(max(0, offset))
+            )
+            return list(result.scalars().all())
+
+    async def count_bundles(self) -> int:
+        """Total number of evidence bundle records."""
+        async with self.alert_session_factory() as session:
+            result = await session.execute(
+                select(func.count()).select_from(EvidenceBundle)
+            )
+            return int(result.scalar_one())
+
+    # ---- EvidenceBundle CRUD ----
+
+    async def create_bundle(self, alert_id: int, node: str) -> EvidenceBundle:
+        """Create a new pending evidence bundle record for an alert."""
+        bundle = EvidenceBundle(alert_id=alert_id, node=node, status="pending")
+        async with self.alert_session_factory() as session:
+            session.add(bundle)
+            await session.commit()
+            await session.refresh(bundle)
+        return bundle
+
+    async def update_bundle(self, bundle_id: int, **kwargs) -> EvidenceBundle | None:
+        """Update fields on an existing bundle. Returns the updated record or None."""
+        async with self.alert_session_factory() as session:
+            bundle = await session.get(EvidenceBundle, bundle_id)
+            if bundle is None:
+                return None
+            for key, value in kwargs.items():
+                # Alert-store datetime columns are stored naive-UTC. Normalize
+                # aware datetimes (e.g. window_start/window_end from the agent's
+                # BundleSpec, which carry +00:00 tzinfo) so asyncpg/Postgres
+                # accepts them instead of raising "can't subtract offset-naive
+                # and offset-aware datetimes".
+                if isinstance(value, datetime) and value.tzinfo is not None:
+                    value = value.astimezone(UTC).replace(tzinfo=None)
+                setattr(bundle, key, value)
+            await session.commit()
+            await session.refresh(bundle)
+        return bundle
+
+    async def get_bundle(self, bundle_id: int) -> EvidenceBundle | None:
+        """Fetch a single bundle by its primary key."""
+        async with self.alert_session_factory() as session:
+            return await session.get(EvidenceBundle, bundle_id)
+
+    async def list_bundles(
+        self,
+        node: str,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> list[EvidenceBundle]:
+        """List complete or partial bundles for a node within a time window.
+
+        Returns bundles whose collection window overlaps the requested range,
+        ordered newest first. Excludes pending/assembling/failed/grounded rows
+        since those are not ready for attachment.
+        """
+        ws = _to_naive_utc(window_start)
+        we = _to_naive_utc(window_end)
+        async with self.alert_session_factory() as session:
+            result = await session.execute(
+                select(EvidenceBundle)
+                .where(
+                    EvidenceBundle.node == node,
+                    EvidenceBundle.status.in_(("complete", "partial")),
+                    EvidenceBundle.window_start <= we,
+                    EvidenceBundle.window_end >= ws,
+                )
+                .order_by(EvidenceBundle.created_at.desc())
+            )
+            return list(result.scalars().all())
+
+    async def has_bundle_covering(
+        self,
+        node: str,
+        occurred_at: datetime,
+        tolerance_minutes: int = 30,
+    ) -> bool:
+        """Return True if a complete/partial bundle already covers this incident.
+
+        Prevents the agent from re-investigating the same fault if a bundle was
+        already assembled. A bundle covers the incident when occurred_at falls
+        within [window_start - tolerance, window_end + tolerance].
+        """
+        ts = _to_naive_utc(occurred_at)
+        tolerance = timedelta(minutes=tolerance_minutes)
+        async with self.alert_session_factory() as session:
+            row = await session.scalar(
+                select(EvidenceBundle.id).where(
+                    EvidenceBundle.node == node,
+                    EvidenceBundle.status.in_(("complete", "partial")),
+                    EvidenceBundle.window_start <= ts + tolerance,
+                    EvidenceBundle.window_end >= ts - tolerance,
+                )
+            )
+            return row is not None

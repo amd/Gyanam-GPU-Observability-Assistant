@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for AlertManager helpers: rate limiting, queueing, webhook, URL checks."""
 
+import asyncio
 from datetime import UTC, datetime
 
 from src.alert_manager import AlertManager, RateLimiter, _is_unreachable_from_bmc
@@ -14,7 +15,7 @@ class _FakeRepo:
 
     async def create_alerts_batch(self, batch):
         self.written.extend(batch)
-        return len(batch)
+        return list(range(1, len(batch) + 1))  # stub IDs
 
 
 def _mgr(**kw):
@@ -101,6 +102,47 @@ async def test_write_batch_empty_noop():
     assert mgr._alerts_written == 0
 
 
+async def test_write_batch_fires_bundle_callback_for_critical():
+    """When a bundle callback is configured, newly-written Critical/Warning
+    alerts fan out to it via the dedup-key -> alert_id lookup."""
+    calls = []
+
+    async def cb(aid, sev):
+        calls.append((aid, sev))
+
+    mgr = _mgr(bundle_callback=cb)
+    await mgr._write_batch([_alert(sev="Critical")])
+    await asyncio.sleep(0)  # let the created task run
+    assert calls, "bundle callback should fire for Critical"
+    assert any(sev == "Critical" for _, sev in calls)
+    # Severity-less (OK) alerts must not fire
+    calls.clear()
+    await mgr._write_batch([_alert(sev="OK")])
+    await asyncio.sleep(0)
+    assert calls == []
+
+
+async def test_write_batch_fires_bundle_callback_for_warning():
+    calls = []
+
+    async def cb(aid, sev):
+        calls.append((aid, sev))
+
+    mgr = _mgr(bundle_callback=cb)
+    await mgr._write_batch([_alert(sev="Warning")])
+    await asyncio.sleep(0)
+    assert any(sev == "Warning" for _, sev in calls)
+
+
+async def test_safe_bundle_callback_isolates_exception():
+    async def boom(aid, sev):
+        raise RuntimeError("callback exploded")
+
+    mgr = _mgr(bundle_callback=boom)
+    # must not raise
+    await mgr._safe_bundle_callback(1, "Critical")
+
+
 # ---- webhook event processing ----
 
 
@@ -131,6 +173,26 @@ async def test_process_webhook_unknown_target_noop():
 def test_get_stats_shape():
     mgr = _mgr()
     stats = mgr.get_stats()
+def test_get_stats_webhook_reports_connected():
+    mgr = _mgr()
+
+    class _Stub:
+        target_id = 1
+        target_name = "n1"
+        is_subscribed = True
+        subscription_id = "42"
+
+    mgr._webhook_subscribers[1] = _Stub()
+    stats = mgr.get_stats()
+    subs = [s for s in stats["subscribers"] if s["target_id"] == 1]
+    assert len(subs) == 1
+    assert subs[0]["subscription_type"] == "webhook"
+    assert subs[0]["is_subscribed"] is True
+    # A subscribed webhook must report a "connected" state so the API/UI do
+    # not fall through to their "stopped" default.
+    assert subs[0]["state"] == "connected"
+
+
     for key in (
         "enabled",
         "running",

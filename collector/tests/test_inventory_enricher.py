@@ -278,3 +278,104 @@ async def test_apply_inventory_height_only_preserves_manual(repo):
     await apply_inventory(repo, target, _inv(height_u=6, placement=None), _CFG)
     # manual height is not clobbered by the redfish-sourced chassis height.
     assert (await repo.get_target(target.id)).loc_rack_u_height == 3
+
+
+
+# ---- exception / early-return branches ----
+
+
+async def test_run_swallows_pass_exception_and_continues(monkeypatch):
+    # A bad pass must log and loop, not kill the enricher.
+    enr = InventoryEnricher(None, InventoryConfig(), _CFG)
+    calls = []
+    calls.append(1)
+
+    async def boom():
+        raise RuntimeError("pass failed")
+
+    async def cancel_sleep(_s):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(enr, "_run_pass", boom)
+    monkeypatch.setattr(asyncio, "sleep", cancel_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await enr.run()
+    assert calls == [1]
+
+
+async def test_enrich_one_connection_exception_logged(repo, monkeypatch):
+    target = await repo.create_target(name="cx", host="h", username="u", password="p")
+    enr = _enricher(repo)
+
+    class _BoomClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def test_connection(self):
+            raise OSError("conn refused")
+
+    monkeypatch.setattr(enr, "_build_client", lambda t: _BoomClient())
+    await enr._enrich_one(target)
+    assert (await repo.get_target(target.id)).inventory_updated_at is None
+
+
+async def test_discover_reports_exception_swallowed(repo, monkeypatch):
+    target = await repo.create_target(name="dx", host="h", username="u", password="p")
+    enr = _enricher(repo)
+
+    async def boom(client, exclude_aggregates=False):
+        raise RuntimeError("discovery dead")
+
+    monkeypatch.setattr(
+        "src.inventory.enricher.discover_metric_reports", boom
+    )
+    await enr._discover_reports(target, None)  # must not raise
+    assert (await repo.get_target(target.id)).discovered_reports is None
+
+
+async def test_enrich_one_discovery_error_still_applies_inventory(repo, monkeypatch):
+    target = await repo.create_target(name="de", host="h", username="u", password="p")
+    enr = _enricher(repo)
+    monkeypatch.setattr(enr, "_build_client", lambda t: _FakeClient(ok=True))
+
+    async def fake_collect(client, unit_type, gpu_count):
+        return Inventory(model="UBB8", height_u=6)
+
+    monkeypatch.setattr("src.inventory.enricher.collect_inventory", fake_collect)
+
+    async def boom(client, exclude_aggregates=False):
+        raise RuntimeError("report discovery exploded")
+
+    monkeypatch.setattr("src.inventory.enricher.discover_metric_reports", boom)
+    await enr._enrich_one(target)
+    updated = await repo.get_target(target.id)
+    # Inventory still applied even though report discovery failed.
+    assert updated.inventory_json is not None and updated.inventory_source == "redfish"
+
+
+async def test_run_re_raises_cancelled_error_from_pass(monkeypatch):
+    enr = InventoryEnricher(None, InventoryConfig(), _CFG)
+
+    async def cancel_pass():
+        raise asyncio.CancelledError()
+
+    async def never_sleep(_s):
+        raise AssertionError("should not sleep after cancel")
+
+    monkeypatch.setattr(enr, "_run_pass", cancel_pass)
+    monkeypatch.setattr(asyncio, "sleep", never_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await enr.run()
+
+
+async def test_run_pass_empty_due_returns_early(repo, monkeypatch):
+    # Manual-mode target that is fresh -> nothing due -> early return.
+    await repo.create_target(
+        name="fresh", host="h", username="u", password="p", metric_discovery_mode="manual"
+    )
+    enr = _enricher(repo)
+    monkeypatch.setattr(enr, "_is_due", lambda t: False)
+    await enr._run_pass()  # must not raise

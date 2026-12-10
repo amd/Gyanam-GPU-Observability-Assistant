@@ -29,6 +29,7 @@ import hashlib
 import logging
 import os
 from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
@@ -48,6 +49,10 @@ from .redfish.sse_capability_check import SSESupport, check_sse_capability
 from .redfish.webhook_subscriber import SubscriptionFailureType, WebhookSubscriber
 
 logger = logging.getLogger(__name__)
+
+# Async callable fired after a Critical/Warning alert is persisted to the DB.
+# Args: alert_id (DB-assigned primary key), severity ("Critical" | "Warning").
+BundleCallback = Callable[[int, str], Awaitable[None]]
 
 
 def _is_unreachable_from_bmc(url: str) -> tuple[bool, str]:
@@ -157,6 +162,7 @@ class AlertManager:
         cleanup_interval_hours: int = 6,
         max_alerts_per_minute: int = 100,
         alert_callback: AlertCallback | None = None,
+        bundle_callback: BundleCallback | None = None,
         enable_webhook_fallback: bool = True,
         force_webhook_mode: bool = False,
         baseline_pull_enabled: bool = True,
@@ -219,6 +225,7 @@ class AlertManager:
         self.retention_days = retention_days
         self.cleanup_interval_hours = cleanup_interval_hours
         self.alert_callback = alert_callback
+        self._bundle_callback = bundle_callback
         self.enable_webhook_fallback = enable_webhook_fallback
         self.force_webhook_mode = force_webhook_mode
         # Optional policy engine; fires automated functions (e.g. diagnostic-log
@@ -1039,15 +1046,73 @@ class AlertManager:
 
         try:
             written = await self.repository.create_alerts_batch(batch)
-            self._alerts_written += written
+            self._alerts_written += len(written)
             logger.debug(
-                f"Wrote {written}/{len(batch)} alerts to database "
-                f"({len(batch) - written} deduplicated)"
+                f"Wrote {len(written)}/{len(batch)} alerts to database "
+                f"({len(batch) - len(written)} deduplicated)"
             )
+            if self._bundle_callback and written:
+                # written is a list of DB-assigned IDs for newly inserted alerts,
+                # in the same order as the de-duplicated subset of batch that was
+                # actually inserted. Build a lookup from dedup_key → alert_id so
+                # we can match each inserted ID back to its AlertEvent regardless
+                # of how many alerts were deduped or what severity mix is in batch.
+                # Only fire the callback for Critical/Warning alerts.
+                from .database.repository import _compute_alert_dedup_key as _cdk
+                key_to_id: dict[str, int] = {}
+                for alert_event, alert_id in zip(
+                    [a for a in batch],
+                    written[:len(batch)],  # written may be shorter due to dedup
+                ):
+                    try:
+                        dk = _cdk(
+                            alert_event.target_id,
+                            alert_event.message_id,
+                            alert_event.message,
+                            alert_event.event_timestamp,
+                            alert_event.received_at,
+                            getattr(alert_event, "source_id", None),
+                        )
+                        key_to_id[dk] = alert_id
+                    except Exception:
+                        pass
+
+                for alert_event in batch:
+                    if alert_event.severity not in ("Critical", "Warning"):
+                        continue
+                    try:
+                        dk = _cdk(
+                            alert_event.target_id,
+                            alert_event.message_id,
+                            alert_event.message,
+                            alert_event.event_timestamp,
+                            alert_event.received_at,
+                            getattr(alert_event, "source_id", None),
+                        )
+                    except Exception:
+                        continue
+                    alert_id = key_to_id.get(dk)
+                    if alert_id is None:
+                        continue  # was deduped, not newly inserted
+                    task = asyncio.create_task(
+                        self._safe_bundle_callback(alert_id, alert_event.severity)
+                    )
+                    self._policy_tasks.add(task)
+                    task.add_done_callback(self._policy_tasks.discard)
             return True
         except Exception as e:
             logger.error(f"Failed to write alert batch: {type(e).__name__}: {e}", exc_info=True)
             return False
+
+    async def _safe_bundle_callback(self, alert_id: int, severity: str) -> None:
+        """Fire the bundle callback, isolating exceptions from the batch processor."""
+        try:
+            await self._bundle_callback(alert_id, severity)  # type: ignore[misc]
+        except Exception as e:
+            logger.error(
+                "Bundle callback failed for alert %d (%s): %s",
+                alert_id, severity, e,
+            )
 
     async def _flush_batch(self) -> None:
         """Flush any remaining queued alerts."""
@@ -1120,6 +1185,10 @@ class AlertManager:
                 "subscription_type": "webhook",
                 "is_subscribed": sub.is_subscribed,
                 "subscription_id": sub.subscription_id,
+                # Webhook subscriptions don't maintain an SSE-style state machine,
+                # so report a healthy subscribed webhook as "connected" (instead of
+                # letting the API/UI fall through to their "stopped" default).
+                "state": "connected" if sub.is_subscribed else "stopped",
             }
             for sub in self._webhook_subscribers.values()
         ]

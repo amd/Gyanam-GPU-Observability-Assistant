@@ -11,7 +11,10 @@ folding, manager-stats error, manual poll processing, webhook body-cap/errors).
 import asyncio
 import gzip
 import json
+import socket
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -607,3 +610,145 @@ async def test_webhook_processing_error(monkeypatch):
     body = r.json()
     assert body["status"] == "error"
     assert "processing failed" in body["message"]
+
+
+# ---- webhook host auto-detect + bundle callback + stats task ----
+
+async def test_auto_detect_webhook_host_returns_ip(monkeypatch):
+    from src.collector_main import _auto_detect_webhook_host
+    fake_sock = MagicMock()
+    fake_sock.getsockname.return_value = ("192.168.31.10", 0)
+    monkeypatch.setattr(
+        socket, "socket",
+        lambda *a, **k: MagicMock(
+            __enter__=lambda s: fake_sock,
+            __exit__=lambda *a: False,
+            connect=fake_sock.connect,
+            settimeout=lambda *a: None,
+        ),
+    )
+    ip = _auto_detect_webhook_host(["10.0.0.5"])
+    assert ip == "192.168.31.10"
+
+
+async def test_auto_detect_webhook_host_skips_loopback(monkeypatch):
+    from src.collector_main import _auto_detect_webhook_host
+
+    fake_sock = MagicMock()
+    fake_sock.getsockname.return_value = ("127.0.0.1", 0)
+    monkeypatch.setattr(
+        socket, "socket",
+        lambda *a, **k: MagicMock(
+            __enter__=lambda s: fake_sock,
+            __exit__=lambda *a: False,
+            connect=fake_sock.connect,
+            settimeout=lambda *a: None,
+        ),
+    )
+    assert _auto_detect_webhook_host(["10.0.0.5"]) is None
+
+
+async def test_auto_detect_webhook_host_oserror(monkeypatch):
+    from src.collector_main import _auto_detect_webhook_host
+    monkeypatch.setattr(
+        socket, "socket",
+        lambda *a, **k: MagicMock(
+            __enter__=lambda s: MagicMock(connect=MagicMock(side_effect=OSError("no route"))),
+            __exit__=lambda *a: False,
+        ),
+    )
+    assert _auto_detect_webhook_host(["10.0.0.5"]) is None
+
+
+async def test_make_bundle_callback_posts_to_agent(monkeypatch):
+    from src.collector_main import _make_bundle_callback
+    import httpx
+
+    class _Resp:
+        status_code = 200
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json):
+            assert url == "http://agent:8082/investigate"
+            assert json == {"alert_id": 5, "severity": "Critical", "node": "unknown"}
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+    cfg = SimpleNamespace(agent=SimpleNamespace(url="http://agent:8082/", timeout_seconds=5))
+    cb = _make_bundle_callback(cfg)
+    await cb(5, "Critical")
+
+
+async def test_make_bundle_callback_swallows_error(monkeypatch):
+    from src.collector_main import _make_bundle_callback
+    import httpx
+
+    class _BadClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            raise ConnectionError("refused")
+
+        async def __aexit__(self, *a):
+            return False
+
+    monkeypatch.setattr(httpx, "AsyncClient", _BadClient)
+    cfg = SimpleNamespace(agent=SimpleNamespace(url="http://agent:8082", timeout_seconds=5))
+    cb = _make_bundle_callback(cfg)
+    await cb(5, "Critical")  # must not raise
+
+
+async def test_collector_stats_task_publishes(monkeypatch):
+    from src.collector_main import collector_stats_task
+    from src.alert_manager import AlertManager
+
+    repo = MagicMock()
+    repo.upsert_collector_stats = AsyncMock()
+    repo.get_active_targets = AsyncMock(return_value=[MagicMock(id=1)])
+
+    alert_manager = MagicMock(spec=AlertManager)
+    alert_manager.enabled = True
+    alert_manager.get_stats = MagicMock(return_value={"alerts_written": 3})
+
+    shard_manager = MagicMock()
+    shard_manager.owned_count = 17
+
+    # Run one iteration by raising CancelledError from the first sleep.
+    async def _cancel_on_sleep(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("asyncio.sleep", _cancel_on_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await collector_stats_task(
+            repo, 1, alert_manager, shard_manager, interval=30.0
+        )
+    repo.upsert_collector_stats.assert_awaited_once()
+    assert repo.upsert_collector_stats.await_args.args[1] == {"alerts_written": 3}
+    assert repo.upsert_collector_stats.await_args.args[2] == 17
+
+
+async def test_collector_stats_task_uses_active_targets_without_shards(monkeypatch):
+    from src.collector_main import collector_stats_task
+
+    repo = MagicMock()
+    repo.upsert_collector_stats = AsyncMock()
+    repo.get_active_targets = AsyncMock(return_value=[MagicMock(id=1), MagicMock(id=2)])
+
+    async def _cancel_on_sleep(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("asyncio.sleep", _cancel_on_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await collector_stats_task(repo, 1, None, None, interval=30.0)
+    repo.upsert_collector_stats.assert_awaited_once()
+    assert repo.upsert_collector_stats.await_args.args[2] == 2

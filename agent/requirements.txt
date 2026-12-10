@@ -1,0 +1,10 @@
+fastapi>=0.128.0
+uvicorn>=0.32.0
+pydantic>=2.10.0
+litellm>=1.50.0
+# litellm's tool-calling path lazy-imports the MCP package
+# (litellm/responses/mcp/... -> "from mcp.types import ..."). Without it, passing
+# `tools` to completion() raises ModuleNotFoundError on every LLM investigation.
+mcp>=1.0.0
+# collector package requirements are installed separately in Dockerfile
+# (collector/requirements.txt) — agent imports collector.src directly

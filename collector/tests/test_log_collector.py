@@ -3,6 +3,8 @@
 """Tests for log-collector filename sanitization, path-traversal defense, and
 the collect orchestration (single/all/_collect_from_target)."""
 
+import asyncio
+
 import pytest
 from src.log_collector import LogCollector, sanitize_filename
 
@@ -63,10 +65,145 @@ async def test_collect_single_target_not_found(lc):
 
 async def test_collect_single_happy_writes_file(lc, repo, monkeypatch):
     target = await _mk(repo)
-    monkeypatch.setattr(lc, "_collect_via_redfish", lambda _t: _async(b"tarball-bytes"))
+    monkeypatch.setattr(lc, "_collect_via_redfish", lambda _t, collect_body=None: _async(b"tarball-bytes"))
     r = await lc.collect_single(target.id)
     assert r["success"] is True and r["file_size_bytes"] == len(b"tarball-bytes")
     assert (lc.storage_dir / r["filename"]).read_bytes() == b"tarball-bytes"
+
+
+async def test_collect_single_same_evidence_coalesces(lc, repo):
+    """A second identical policy request while one is in flight must be
+    folded into the running collection, not rejected or queued (alert storm)."""
+    target = await _mk(repo)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(_t, collect_body=None):
+        started.set()
+        await release.wait()
+        return b"tarball-bytes"
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(lc, "_collect_via_redfish", slow)
+    try:
+        t1 = asyncio.create_task(lc.collect_single(target.id, trigger="policy"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+
+        r2 = await lc.collect_single(target.id, trigger="policy")
+        assert r2["success"] is True
+        assert r2["coalesced"] is True
+
+        release.set()
+        r1 = await asyncio.wait_for(t1, timeout=2)
+        assert r1["success"] is True
+    finally:
+        release.set()
+        monkeypatch.undo()
+
+
+async def test_collect_single_queued_different_evidence_drains_after_release(lc, repo):
+    """A queued request whose evidence differs from the just-finished one must
+    run (drain) once the lock is free — the 'genuinely different evidence' case
+    that collect_single was asked to support."""
+    target = await _mk(repo)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def fake(_t, collect_body=None):
+        calls.append(collect_body)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+        return b"blob"
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(lc, "_collect_via_redfish", fake)
+    try:
+        t1 = asyncio.create_task(lc.collect_single(target.id, trigger="policy"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+
+        # Manual request differs from the in-flight policy one → queued
+        # (with the queued flag so callers can distinguish it from a hard
+        # failure — the bundler uses this to retry after the queue drains).
+        r2 = await lc.collect_single(target.id, trigger="manual")
+        assert r2["success"] is False
+        assert r2["queued"] is True
+        assert "queued" in r2["error"]
+
+        release.set()
+        await asyncio.wait_for(t1, timeout=2)
+        # the drain ran the queued manual request exactly once (both policy
+        # and manual use the default collect_body, so count total calls)
+        await asyncio.sleep(0)
+        assert len(calls) == 2
+    finally:
+        release.set()
+        monkeypatch.undo()
+
+
+async def test_collect_single_queue_bounded(lc, repo):
+    """Only collection_queue_size genuinely-different requests wait; the
+    overfull one is rejected (never an unbounded backlog)."""
+    target = await _mk(repo)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake(_t, collect_body=None):
+        started.set()
+        await release.wait()
+        return b"blob"
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(lc, "_collect_via_redfish", fake)
+    try:
+        t1 = asyncio.create_task(lc.collect_single(target.id, trigger="policy"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+
+        r2 = await lc.collect_single(target.id, trigger="manual")
+        assert "queued" in r2["error"]   # fills the one-slot queue
+
+        r3 = await lc.collect_single(target.id, trigger="manual")
+        assert r3["success"] is False
+        assert r3["queued"] is False      # queue full — rejected, not stacked
+        assert "queue is full" in r3["error"]
+    finally:
+        release.set()
+        monkeypatch.undo()
+
+
+async def test_collect_single_stale_queued_request_dropped(lc, repo):
+    """A queued request that sat past the TTL is pruned on drain instead of
+    running against a BMC that no longer needs it."""
+    target = await _mk(repo)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def fake(_t, collect_body=None):
+        calls.append(collect_body)
+        started.set()
+        await release.wait()
+        return b"blob"
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(lc, "_collect_via_redfish", fake)
+    try:
+        lc.collection_queue_ttl_seconds = 0.01
+        t1 = asyncio.create_task(lc.collect_single(target.id, trigger="policy"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+
+        await lc.collect_single(target.id, trigger="manual")  # enqueued
+        await asyncio.sleep(0.03)  # let the queued request go stale
+
+        release.set()
+        await asyncio.wait_for(t1, timeout=2)
+        await asyncio.sleep(0)
+        # Only the in-flight policy collection ran — the stale manual one dropped
+        assert len(calls) == 1
+    finally:
+        release.set()
+        monkeypatch.undo()
 
 
 async def test_collect_single_lock_busy(lc, repo):
@@ -83,7 +220,7 @@ async def test_collect_single_lock_busy(lc, repo):
 async def test_collect_from_target_failure_records_db(lc, repo, monkeypatch):
     target = await _mk(repo)
 
-    async def boom(_t):
+    async def boom(_t, collect_body=None):
         raise RuntimeError("download exploded")
 
     monkeypatch.setattr(lc, "_collect_via_redfish", boom)
@@ -108,7 +245,7 @@ async def test_collect_all_summary_mixed(lc, repo, monkeypatch):
     await _mk(repo, name="ok", host="h-ok")
     await _mk(repo, name="bad", host="h-bad")
 
-    async def fake(target):
+    async def fake(target, collect_body=None):
         if target.name == "bad":
             raise RuntimeError("nope")
         return b"data"
@@ -251,7 +388,7 @@ async def test_collect_prunes_older_same_node_log(lc, repo, monkeypatch):
     )
     await repo.update_collected_log(old.id, status="completed", file_size_bytes=3)
 
-    monkeypatch.setattr(lc, "_collect_via_redfish", lambda _t: _async(b"new-bytes"))
+    monkeypatch.setattr(lc, "_collect_via_redfish", lambda _t, collect_body=None: _async(b"new-bytes"))
     r = await lc.collect_single(target.id)
 
     assert r["success"] is True

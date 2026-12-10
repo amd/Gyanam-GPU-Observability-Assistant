@@ -1,0 +1,20 @@
+# Opt-in webhook ingress for the collector.
+#
+# Publishes the collector's Redfish webhook receiver on host port 8081 so BMCs
+# without SSE support can deliver alerts from outside the docker network.
+# Enable it from .env:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.webhook.yml
+#   ALERT_WEBHOOK_BASE_URL=http://<host-ip-reachable-from-bmcs>:8081/redfish-webhook
+#   ALERT_ENABLE_WEBHOOK_FALLBACK=true
+#
+# A host port can be bound by only one container, so this pins the collector to
+# a single replica. Polling capacity becomes MAX_TARGETS_PER_SHARD (default 200);
+# raise it for larger fleets. The receiver is unauthenticated plain HTTP with a
+# 1 MiB body cap: expose it only to trusted BMC network segments.
+services:
+  collector:
+    deploy:
+      replicas: 1
+    ports:
+      - "8081:8081"
